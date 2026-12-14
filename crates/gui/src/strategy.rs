@@ -1,0 +1,293 @@
+//! Strategy views shared by the review and study screens.
+//!
+//! Every number here — grid cells, the whole-range bar, a class's mix and
+//! each combo's row — is derived from one per-combo table
+//! ([`NodeHands`]), so they always agree: the whole-range frequency of an
+//! action is the reach-weighted average of the cells, and a cell's colored
+//! height is the share of its combos still in the range.
+
+use crate::theme;
+use crate::widgets::{self, ev_text, GridCell, Job};
+use egui::{vec2, Color32, RichText};
+use holdem::combo::{HandClass, NUM_CLASSES};
+use holdem::{Action, Card};
+use trainer::nodes::{class_fill, ClassStrategy, ComboRow, NodeHands};
+
+/// What the grid shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GridView {
+    /// The acting player's strategy (mix per hand, weighted by range).
+    #[default]
+    Strategy,
+    /// EV of each hand playing the mix.
+    Ev,
+    /// A player's range (index into the spot's players).
+    Range(usize),
+}
+
+/// One decision's data for the views.
+pub struct NodeData<'a> {
+    pub hands: &'a NodeHands,
+    pub actions: &'a [Action],
+    pub labels: &'a [String],
+    pub board: &'a [Card],
+    pub pot: i64,
+}
+
+impl NodeData<'_> {
+    pub fn classes(&self) -> Vec<Option<ClassStrategy>> {
+        self.hands.class_strategies(self.board)
+    }
+
+    pub fn color(&self, a: usize) -> Color32 {
+        theme::action_color(self.actions, a)
+    }
+}
+
+pub fn strategy_cells(d: &NodeData, classes: &[Option<ClassStrategy>]) -> Vec<GridCell> {
+    classes
+        .iter()
+        .map(|c| match c {
+            Some(c) => GridCell {
+                fill: c.fill(),
+                mix: c.freq.iter().enumerate().map(|(a, &f)| (f, d.color(a))).collect(),
+                solid: None,
+                sub: None,
+            },
+            None => GridCell::default(),
+        })
+        .collect()
+}
+
+pub fn ev_cells(d: &NodeData, classes: &[Option<ClassStrategy>]) -> Vec<GridCell> {
+    let scale = (d.pot as f32 * 0.6).max(100.0);
+    classes
+        .iter()
+        .map(|c| match c {
+            Some(c) => GridCell {
+                fill: 1.0,
+                mix: Vec::new(),
+                solid: Some(widgets::ev_color(c.mixed_ev, scale)),
+                sub: Some(short_bb(c.mixed_ev)),
+            },
+            None => GridCell::default(),
+        })
+        .collect()
+}
+
+/// A range: each cell filled to the share of its live combos in range.
+pub fn range_cells(weights: &[f32], board: &[Card], color: Color32) -> Vec<GridCell> {
+    class_fill(weights, board)
+        .into_iter()
+        .map(|f| GridCell {
+            fill: f,
+            mix: if f > 0.0 { vec![(1.0, color)] } else { Vec::new() },
+            solid: None,
+            sub: None,
+        })
+        .collect()
+}
+
+/// "1.2" / "-12" (big blinds, compact for grid cells).
+pub fn short_bb(chips: f32) -> String {
+    let v = chips / trainer::fmt::BB as f32;
+    if v.abs() >= 9.95 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// Grid tooltip for a class.
+pub fn class_tooltip(ui: &mut egui::Ui, d: &NodeData, class: usize, c: Option<&ClassStrategy>) {
+    let name = HandClass::from_grid_index(class).to_string();
+    match c {
+        Some(c) => {
+            ui.label(
+                RichText::new(format!("{name}: {:.2} of {} combos in range", c.combos, c.live)).strong(),
+            );
+            for (a, l) in d.labels.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    widgets::swatch(ui, d.color(a));
+                    ui.label(format!("{l}: {:.1}% · EV {}", 100.0 * c.freq[a], ev_text(c.ev[a])));
+                });
+            }
+            ui.label(widgets::small_weak(format!(
+                "EV playing the mix {} · click for each combo",
+                ev_text(c.mixed_ev)
+            )));
+        }
+        None => {
+            ui.label(format!("{name} isn't in the range here."));
+        }
+    }
+}
+
+/// The whole range's mix: a wide bar and one row per action.
+pub fn range_summary(ui: &mut egui::Ui, d: &NodeData) {
+    let freq = d.hands.range_strategy();
+    let combos = d.hands.range_combos();
+    let segs: Vec<(f32, Color32)> = freq.iter().enumerate().map(|(a, &f)| (f as f32, d.color(a))).collect();
+    let w = ui.available_width().min(560.0);
+    widgets::mix_bar(ui, &segs, vec2(w, 16.0));
+    ui.horizontal_wrapped(|ui| {
+        for (a, l) in d.labels.iter().enumerate() {
+            widgets::swatch(ui, d.color(a));
+            ui.label(RichText::new(format!("{l} {:.1}%", 100.0 * freq[a])).strong()).on_hover_text(format!(
+                "{:.1} of {:.1} combos",
+                freq[a] * combos as f64,
+                combos
+            ));
+            ui.add_space(8.0);
+        }
+    });
+    ui.label(widgets::small_weak(format!(
+        "Whole range: {combos:.1} combos · EV {} · the cells are weighted the same way (colored height = share of the hand's combos in range)",
+        ev_text(d.hands.range_ev())
+    )));
+}
+
+/// Rows of action | bar | frequency | EV.
+pub fn action_table(
+    ui: &mut egui::Ui,
+    id: &str,
+    d: &NodeData,
+    freq: &[f32],
+    ev: &[f32],
+    marks: &[(usize, &str)],
+) {
+    let best = (0..ev.len()).max_by(|&a, &b| ev[a].total_cmp(&ev[b]));
+    egui::Grid::new(id).num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+        for (a, l) in d.labels.iter().enumerate() {
+            ui.horizontal(|ui| {
+                widgets::swatch(ui, d.color(a));
+                ui.label(l);
+            });
+            widgets::frac_bar(ui, freq[a], d.color(a), vec2(90.0, 12.0));
+            ui.label(RichText::new(format!("{:5.1}%", 100.0 * freq[a])).monospace());
+            let mut text = format!("EV {}", ev_text(ev[a]));
+            if Some(a) == best && ev.len() > 1 {
+                text.push_str("  ★");
+            }
+            for &(m, label) in marks {
+                if m == a {
+                    text.push_str("  ");
+                    text.push_str(label);
+                }
+            }
+            ui.label(RichText::new(text).monospace());
+            ui.end_row();
+        }
+    });
+}
+
+/// The selected class: its mix, then each combo (click one for details).
+/// `actual` is the actor's real hand (marked); returns a clicked combo.
+pub fn class_panel(
+    ui: &mut egui::Ui,
+    d: &NodeData,
+    classes: &[Option<ClassStrategy>],
+    class: usize,
+    actual: Option<(usize, &str)>,
+    selected_combo: Option<usize>,
+) -> Option<usize> {
+    let name = HandClass::from_grid_index(class).to_string();
+    let mut clicked = None;
+    let Some(c) = classes.get(class).and_then(|c| c.as_ref()) else {
+        ui.label(RichText::new(format!("{name} isn't in the range here.")).color(theme::WEAK));
+        // The actor's own hand can still be listed (out of range).
+        if let Some((combo, who)) = actual {
+            if HandClass::of_combo(combo).grid_index() == class {
+                if let Some(row) = d.hands.combo_row(combo) {
+                    ui.label(format!("{who} is out of the solver's range here; its strategy if it were in:"));
+                    combo_detail(ui, d, &row, "ooc");
+                }
+            }
+        }
+        return None;
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&name).size(18.0).strong());
+        ui.label(widgets::weak(format!(
+            "{:.2} of {} combos in range ({:.0}%) · class average",
+            c.combos,
+            c.live,
+            100.0 * c.fill()
+        )));
+    });
+    action_table(ui, &format!("class-{class}"), d, &c.freq, &c.ev, &[]);
+    ui.label(widgets::small_weak(format!("EV playing the mix {}", ev_text(c.mixed_ev))));
+    ui.add_space(6.0);
+    ui.label(RichText::new("Combos").color(theme::ACCENT));
+    let rows = d.hands.combo_rows(class);
+    egui::Grid::new(format!("combos-{class}")).num_columns(4).spacing([10.0, 3.0]).striped(true).show(
+        ui,
+        |ui| {
+            for r in &rows {
+                let is_actual = actual.is_some_and(|(a, _)| a == r.combo);
+                let selected = selected_combo == Some(r.combo);
+                let job = Job::new(15.0).combo(r.combo).build();
+                let resp = ui.selectable_label(selected, job);
+                if resp.clicked() {
+                    clicked = Some(r.combo);
+                }
+                let segs: Vec<(f32, Color32)> =
+                    r.mix.iter().enumerate().map(|(a, &f)| (f, d.color(a))).collect();
+                let bar = widgets::mix_bar(ui, &segs, vec2(110.0, 14.0));
+                bar.on_hover_ui(|ui| {
+                    for (a, l) in d.labels.iter().enumerate() {
+                        ui.label(format!("{l}: {:.1}% · EV {}", 100.0 * r.mix[a], ev_text(r.ev[a])));
+                    }
+                });
+                let reach = if r.reach <= 0.0 {
+                    "not in range".to_string()
+                } else {
+                    format!("{:.0}% in range", 100.0 * r.reach)
+                };
+                ui.label(widgets::small_weak(reach));
+                let mut ev = format!("EV {}", ev_text(r.mixed_ev));
+                if let Some((_, who)) = actual.filter(|_| is_actual) {
+                    ev.push_str(&format!("  ← {who}"));
+                }
+                ui.label(RichText::new(ev).color(if is_actual { theme::GOLD } else { theme::TEXT }));
+                ui.end_row();
+            }
+        },
+    );
+    if let Some(row) = selected_combo.and_then(|c| rows.iter().find(|r| r.combo == c)) {
+        ui.add_space(6.0);
+        combo_detail(ui, d, row, "sel");
+    }
+    clicked
+}
+
+/// One combo's strategy: mix and EV of every action.
+pub fn combo_detail(ui: &mut egui::Ui, d: &NodeData, row: &ComboRow, id: &str) {
+    widgets::section(ui, "", |ui| {
+        ui.horizontal(|ui| {
+            Job::new(17.0).combo(row.combo).show(ui);
+            ui.label(widgets::weak(if row.reach > 0.0 {
+                format!("{:.0}% of this combo reaches here · EV {}", 100.0 * row.reach, ev_text(row.mixed_ev))
+            } else {
+                format!("not in the range here · EV {}", ev_text(row.mixed_ev))
+            }));
+        });
+        action_table(ui, &format!("combo-{id}-{}", row.combo), d, &row.mix, &row.ev, &[]);
+    });
+}
+
+/// Legend for a strategy grid.
+pub fn legend(ui: &mut egui::Ui, d: &NodeData) {
+    let entries: Vec<(Color32, String)> =
+        d.labels.iter().enumerate().map(|(a, l)| (d.color(a), l.clone())).collect();
+    widgets::legend(ui, &entries);
+}
+
+/// Grid index of a combo's class.
+pub fn class_of(combo: usize) -> usize {
+    HandClass::of_combo(combo).grid_index()
+}
+
+pub fn valid_class(c: usize) -> bool {
+    c < NUM_CLASSES
+}

@@ -459,7 +459,7 @@ impl Session {
         }
         let hands: Vec<_> = self.history[self.saved..self.settled].iter().map(|h| h.to_saved()).collect();
         let store = self.store.as_ref().unwrap();
-        let res = store.append_hands(&hands).and_then(|()| store.write_meta(&self.meta()));
+        let res = store.append_hands(&hands).and_then(|_| store.write_meta(&self.meta()));
         match res {
             Ok(()) => self.saved = self.settled,
             Err(e) => {
@@ -526,13 +526,15 @@ impl Session {
         s.next_id = meta.next_id.max(1);
         s.created = meta.created;
         let (menu, charts) = (s.config.menu.clone(), Arc::clone(&s.charts));
+        let store = SessionStore::open(&root, &meta.id).map_err(|e| e.to_string())?;
+        let details = store.details_path();
         s.history = loaded
             .hands
             .into_iter()
-            .map(|h| LiveHand::from_saved(h, menu.clone(), Arc::clone(&charts)))
+            .map(|h| LiveHand::from_saved(h, menu.clone(), Arc::clone(&charts), Some(details.clone())))
             .collect();
         s.saved = s.history.len();
-        s.store = Some(SessionStore::open(&root, &meta.id).map_err(|e| e.to_string())?);
+        s.store = Some(store);
         s.save_root = Some(root);
         s.settle(false);
         Ok(s)

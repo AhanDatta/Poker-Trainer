@@ -1,6 +1,6 @@
 [package]
 name = "poker-trainer"
-description = "Terminal NLHE trainer: play hands against AI styles and check your decisions with a solver"
+description = "NLHE trainer: play hands against AI styles and review every decision with a solver, in a desktop GUI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,11 @@ solver.workspace = true
 trainer.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-crossterm.workspace = true
-ratatui.workspace = true
 rand.workspace = true
+serde_json.workspace = true
+eframe = "0.33"
+egui = "0.33"
+
+[dev-dependencies]
+egui_kittest = "0.33"
+image = { version = "0.25", default-features = false, features = ["png"] }
