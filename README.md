@@ -608,6 +608,13 @@ the turn and flop benchmarks.
 * **Review line data and export:** every decision on a reviewed hand's line
   has both players' data; your graded decisions match it (mix, EV and range
   frequencies); it survives saving and loading; 3-way pots included.
+* **Review on the GPU:** the same seeded hands reviewed with `backend =
+  "gpu"` and `"auto"` record the same line as on the CPU, with per-combo
+  mixes and EVs within the GPU's fast-precision rounding. Without a usable
+  GPU (or a `gpu` build) the review is the CPU's, bit for bit, and says the
+  GPU wasn't used; the GUI test checks that note shows on the review
+  screen. Run them with `--features gpu` to cover the GPU itself;
+  `CUDA_VISIBLE_DEVICES=-1` checks the fallback in a `gpu` build.
 * **GUI (`egui_kittest`, headless):** scripted sessions click through the
   setup, play hands, open the review, select hands and combos, check that
   the grid's reach-weighted average equals the whole-range bar, copy and

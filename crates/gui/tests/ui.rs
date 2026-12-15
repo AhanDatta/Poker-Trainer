@@ -421,3 +421,30 @@ fn setup_controls_and_sizes() {
     assert_eq!(h.state().screen, Screen::Help);
     assert!(has(&h, "Grades"), "Grades");
 }
+
+/// "Solve on: GPU": the toast in builds without GPU support, and a review
+/// that completes either way, saying so when the solve stayed on the CPU.
+#[test]
+fn gpu_backend_reviews_and_says_where_it_solved() {
+    let app = App::new(Session::new(quick_cfg(5)).unwrap(), "/nonexistent/x.toml".into());
+    let mut h = harness(app);
+    h.run_steps(2);
+    h.query_all_by_label("GPU").next().expect("the GPU option").click();
+    h.run_steps(1);
+    assert_eq!(h.state().session.config.solver.backend, trainer::SolverBackend::Gpu);
+    let toast = h.state().toast.as_ref().map(|(t, _)| t.clone());
+    assert_eq!(toast.is_some_and(|t| t.contains("no GPU support")), !solver::GPU_SUPPORT);
+
+    h.state_mut().play();
+    play_reviewed(&mut h, 1);
+    h.key_press(Key::R);
+    h.run_steps(3);
+    assert_eq!(h.state().screen, Screen::Review);
+    assert!(has(&h, "Selected hand"), "the review shows line data");
+    let notes = h.state().current().unwrap().review().unwrap().status().notes;
+    let fell_back = notes.iter().any(|n| n.contains("GPU not used"));
+    if !solver::GPU_SUPPORT {
+        assert!(fell_back, "{notes:?}");
+    }
+    assert_eq!(has(&h, "GPU not used"), fell_back, "the review screen shows the fallback note");
+}

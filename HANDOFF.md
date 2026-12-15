@@ -97,63 +97,32 @@ The user asked:
   in the rest of the codebase."
 - "Go back and check for issues in the code and test more extensively."
 
-None of this is finished. Here's where each stands.
+Item 1 is done; 2 and 3 are not. Here's where each stands.
 
-### 1. GPU integration
+### 1. GPU integration (done)
 
-**Verified by reading the code:**
-- Setup has a "Solve on: CPU / Auto / GPU" control (`setup.rs`, `SetupItem::SolveOn`).
-  It warns when the build lacks the `gpu` feature. `tests/ui.rs` (around
-  line 402) clicks it.
-- `crates/gui/Cargo.toml` has `gpu = ["trainer/gpu"]`.
-- The backend reaches the solver through `hu_config`
-  (`cfg.backend = s.backend.into()`). Both the review and study mode use
-  `hu_config`/`run_hu` (`trainer/src/study.rs:803`).
-- After a GPU solve, the solver copies its results back to the host
-  (`download_from_gpu` in `solver/src/lib.rs`). `query()` then works as on
-  the CPU, so the line data (built from `query`) shouldn't depend on the
-  backend.
-- `run_hu` adds a review note when GPU was requested but not used ("solved
-  on the CPU (GPU not used: …)"). The review screen shows notes.
-
-**Not verified:**
-- **`--features gpu` has never been compiled on this branch.** There's no
-  CUDA toolkit or GPU in the container. nvcc can be fetched from PyPI
-  (allowed host). Unpack the wheels and point `CUDA_PATH` at the result:
-  ```bash
-  pip download --no-deps -d dl "nvidia-cuda-nvcc==13.2.86" "nvidia-nvvm==13.2.86" \
-    "nvidia-cuda-crt==13.2.86" "nvidia-cuda-cccl==13.2.86" "nvidia-cuda-runtime>=13.2,<13.3"
-  ```
-  ```bash
-  mkdir x && for w in dl/*.whl; do python3 -I -m zipfile -e "$w" x/; done
-  ```
-  ```bash
-  chmod +x x/nvidia/cu13/bin/* x/nvidia/cu13/nvvm/bin/*
-  ```
-  ```bash
-  CUDA_PATH=$PWD/x/nvidia/cu13 cargo build -p poker-trainer --features gpu
-  ```
-- Results so far. These are **pre-existing solver kernel issues on Linux**,
-  not caused by this branch:
-  - CUDA 13.0: `cuda/include/solver/core.cuh:74`, where
-    `cuda::std::views::iota` doesn't exist in 13.0's CCCL. So 13.0 is too
-    old, even though the README says "13.x".
-  - CUDA 13.2 and 13.5 with the GCC host compiler:
-    `cuda/kernels/terminal.cu:42`, where
-    `extern __shared__ alignas(16) unsigned char terminal_shared[];` gives
-    "attribute does not apply to any entity". On GCC, `__shared__` expands
-    to a GNU attribute that can't come before `alignas`. It probably
-    compiles with MSVC on Windows, where the user builds.
-  - Candidate fix: change it to `__align__(16)`. It was tried, but the
-    build was stopped before finishing, so it's unverified and was
-    reverted. More `-Werror all-warnings` failures may follow it.
-  - Ask the user before changing solver kernels, since that's outside
-    this branch's scope.
-- Once it compiles, add a test that runs without a GPU. In a gpu build with
-  no driver and `backend = Gpu`, a reviewed hand should still have full line
-  data, plus the "GPU not used" note. Look at `crates/solver/tests/gpu_fault.rs`
-  and `solver/src/tests.rs` (around 370–405) for how the solver tests this.
-  A kittest check that the note shows on the review screen would also help.
+Verified on the user's Windows machine (RTX 4060 Laptop, CUDA 13.4, MSVC
+host compiler):
+- `cargo build --workspace --all-targets --features poker-trainer/gpu`
+  builds, and the kernels compile to sm_89 fatbins. The GCC `alignas` and
+  CUDA 13.0 `views::iota` problems seen in a Linux container don't affect
+  this setup. They're still open for Linux builds, and they're solver-kernel
+  issues outside this branch.
+- `cargo test -p trainer -p poker-trainer --features poker-trainer/gpu`
+  passes.
+- New `crates/trainer/tests/gpu_review.rs` plays the same seeded hands with
+  the CPU backend and with `gpu`/`auto`, and compares every line node
+  (actions, combos, per-combo mix and EV):
+  - With a GPU, the measured max differences were 3e-4 in mix and 3e-4 of
+    the pot in EV. Asserted under 5e-3, with no "GPU not used" notes.
+  - Without one (a non-gpu build, or a gpu build with
+    `CUDA_VISIBLE_DEVICES=-1`), results are bit-identical to the CPU, and
+    `backend = "gpu"` adds the note.
+- New kittest `gpu_backend_reviews_and_says_where_it_solved` checks the
+  setup toast in non-gpu builds, and that the review screen shows the
+  fallback note exactly when the solve fell back.
+- 3-way solves have no GPU path at this base (`b30e64a`). The setup text
+  says "Heads-up solves", which matches.
 
 ### 2. Property-based tests (proptest, like the rest of the codebase)
 The codebase already has `holdem/tests/properties.rs`,
