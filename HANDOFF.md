@@ -97,7 +97,7 @@ The user asked:
   in the rest of the codebase."
 - "Go back and check for issues in the code and test more extensively."
 
-Items 1 and 2 are done; 3 is done except for some extra GUI tests. Here's where each stands.
+Items 1 and 2 are done; 3 is done except for some extra GUI tests. Item 4 (GUI polish) came after. Here's where each stands.
 
 ### 1. GPU integration (done)
 
@@ -190,3 +190,43 @@ Still open from the original list:
 When done, update the README's Testing section if new kinds of tests are
 added, commit on `claude/wizardly-cerf-mkcyak`, push it, and report to the
 user. If something is skipped (e.g. no GPU to run on), say so.
+
+### 4. GUI polish and redesign (done)
+
+The user then asked to "make it intuitive and nice". From a screenshot
+audit they chose three redesigns (table, review coach summary, history and
+score); first-run guidance was offered and declined. All done:
+
+- **Fixes:** glyphs the fonts lack (✓ → ✔ for grades, → ← ↑ ↓ ▲ ▼ □ ◆ ●);
+  a property test (`every_label_glyph_is_in_the_fonts`) scans the GUI's
+  string literals for missing glyphs. "You's strategy" / "You calls"
+  grammar. The hand grid fills its width (cells may be wider than tall).
+  The strategy bar matches the grid's width. Checkboxes and radio buttons
+  are lighter, with an outline. The top bar shows percentages after 5
+  graded decisions and the frequency score after 20.
+- **EV grid:** colored against the range's combo-weighted average EV, with
+  a legend; before, almost everything was green because absolute EV is
+  mostly positive.
+- **Table:** a felt of fixed proportions, sized to the window; hole cards
+  shown in full beside or above/below the nameplate, toward the middle;
+  bets placed by a small search (first free spot near the seat, on the
+  felt, nearest its own seat); dealer button likewise. `table_layout` is a
+  pure function, and a property test checks it for 2–9 players at every
+  window size from the minimum (760×540 table area) up. The side panel
+  has a solver box (stage, progress bar, iteration and exploitability,
+  elapsed, *Open review*) instead of the status line that got cut off,
+  and the hand log draws cards in color.
+- **Review:** a "Your decisions" strip under the header lists the hero's
+  graded decisions worst first (`review::coach_items`); clicking one jumps
+  there; **M** / *Next mistake* cycles through Inaccuracy-or-worse ones
+  (`review::next_mistake`, property-tested).
+- **History:** filters (all / with mistakes, by position), a board column,
+  colored grade pills with tooltips, whole-row click. `history::listed`
+  and `hand_grades` are public for tests.
+- **Score:** grade counts and average loss first; the frequency score in
+  words once there are 20 decisions (a progress bar before that); the
+  statistics are under *Details*.
+
+Tests: kittests `history_filters_and_score_states`, plus coach-strip checks
+in `setup_play_review_export`; properties for the table layout, log text,
+EV colors, grid sizing and next-mistake.

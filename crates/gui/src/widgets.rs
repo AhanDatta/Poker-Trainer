@@ -55,6 +55,33 @@ impl Job {
         self
     }
 
+    /// Text in which card names ("Ah", "Td") are drawn as colored cards
+    /// (A♥, T♦); everything else in `color`.
+    pub fn rich(mut self, s: &str, color: Color32) -> Job {
+        let mut plain = String::new();
+        let mut rest = s;
+        while !rest.is_empty() {
+            match card_token(rest) {
+                Some((c, len)) if word_start(s, rest) => {
+                    if !plain.is_empty() {
+                        self = self.text(std::mem::take(&mut plain), color);
+                    }
+                    self = self.card(c);
+                    rest = &rest[len..];
+                }
+                _ => {
+                    let ch = rest.chars().next().unwrap();
+                    plain.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+        }
+        if !plain.is_empty() {
+            self = self.text(plain, color);
+        }
+        self
+    }
+
     /// A combo, high card first.
     pub fn combo(self, combo: usize) -> Job {
         let (a, b) = combo_cards(combo);
@@ -71,12 +98,40 @@ impl Job {
     }
 }
 
+/// A card name ("Ah") at the start of `s`, standing alone as a word (what
+/// follows is the end, a space or punctuation), and its length in bytes.
+pub fn card_token(s: &str) -> Option<(Card, usize)> {
+    let b = s.as_bytes();
+    if b.len() < 2 || !b"23456789TJQKA".contains(&b[0]) || !b"cdhs".contains(&b[1]) {
+        return None;
+    }
+    if b.get(2).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    s[..2].parse().ok().map(|c| (c, 2))
+}
+
+/// Whether `rest` (a suffix of `whole`) starts a word.
+fn word_start(whole: &str, rest: &str) -> bool {
+    let at = whole.len() - rest.len();
+    whole[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
+}
+
 pub fn cards_label(ui: &mut Ui, cards: &[Card], size: f32) -> Response {
     Job::new(size).cards(cards).show(ui)
 }
 
 pub fn combo_label(ui: &mut Ui, combo: usize, size: f32) -> Response {
     Job::new(size).combo(combo).show(ui)
+}
+
+/// The text with its first letter in upper case.
+pub fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }
 
 /// Text of a chip amount in big blinds ("2.5bb").
@@ -262,38 +317,49 @@ pub struct GridOutput {
 }
 
 /// The grid cell (`row * 13 + col`) under a point of a hand grid drawn in
-/// the square `rect`.
+/// `rect` (13 x 13 cells of equal size).
 pub fn grid_index_at(rect: Rect, p: Pos2) -> Option<usize> {
-    if !rect.contains(p) || rect.width() <= 0.0 {
+    if !rect.contains(p) || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return None;
     }
-    let cell = rect.width() / 13.0;
-    let col = (((p.x - rect.left()) / cell) as usize).min(12);
-    let row = (((p.y - rect.top()) / cell) as usize).min(12);
+    let col = (((p.x - rect.left()) / (rect.width() / 13.0)) as usize).min(12);
+    let row = (((p.y - rect.top()) / (rect.height() / 13.0)) as usize).min(12);
     Some(row * 13 + col)
 }
 
+/// Size of a hand grid in the space available: at most `max_height` tall,
+/// cells up to 1.5 times as wide as tall so the grid uses the width it
+/// has, and never taller than wide.
+pub fn grid_size(avail: egui::Vec2, max_height: f32) -> egui::Vec2 {
+    let h = avail.y.min(max_height).max(240.0);
+    let w = avail.x.min(h * 1.5).max(240.0);
+    vec2(w, h.min(w))
+}
+
 /// The 13x13 hand grid: suited hands above the diagonal, offsuit below.
-/// `marks` outline cells (e.g. the hero's hand); `selected` gets a white frame.
+/// `marks` outline cells (e.g. the hero's hand); `selected` gets a white
+/// frame. The grid is at most `max_height` tall (see [`grid_size`]).
 pub fn hand_grid(
     ui: &mut Ui,
     cells: &[GridCell],
     selected: Option<usize>,
     marks: &[(usize, Color32)],
-    max_side: f32,
+    max_height: f32,
 ) -> GridOutput {
-    let avail = ui.available_size();
-    let side = avail.x.min(avail.y).min(max_side).max(240.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let size = grid_size(ui.available_size(), max_height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter_at(rect.expand(2.0));
-    let cell = side / 13.0;
+    let (cw, ch) = (size.x / 13.0, size.y / 13.0);
+    let cell = cw.min(ch);
     let label_font = FontId::proportional((cell * 0.3).clamp(8.0, 15.0));
     let sub_font = FontId::proportional((cell * 0.25).clamp(7.0, 12.0));
     let idx_at = |p: Pos2| grid_index_at(rect, p);
-    for (g, c) in cells.iter().enumerate().take(NUM_CLASSES) {
+    let cell_rect = |g: usize| {
         let (row, col) = (g / 13, g % 13);
-        let r = Rect::from_min_size(rect.min + vec2(col as f32 * cell, row as f32 * cell), vec2(cell, cell))
-            .shrink(0.75);
+        Rect::from_min_size(rect.min + vec2(col as f32 * cw, row as f32 * ch), vec2(cw, ch))
+    };
+    for (g, c) in cells.iter().enumerate().take(NUM_CLASSES) {
+        let r = cell_rect(g).shrink(0.75);
         painter.rect_filled(r, 2.0, theme::EMPTY);
         let mut in_range = false;
         if let Some(color) = c.solid {
@@ -346,16 +412,17 @@ pub fn hand_grid(
     }
     for &(g, color) in marks {
         if g < NUM_CLASSES {
-            let (row, col) = (g / 13, g % 13);
-            let r =
-                Rect::from_min_size(rect.min + vec2(col as f32 * cell, row as f32 * cell), vec2(cell, cell));
-            painter.rect_stroke(r.shrink(1.0), 3.0, Stroke::new(2.5_f32, color), StrokeKind::Inside);
+            painter.rect_stroke(
+                cell_rect(g).shrink(1.0),
+                3.0,
+                Stroke::new(2.5_f32, color),
+                StrokeKind::Inside,
+            );
         }
     }
     let hovered = response.hover_pos().and_then(idx_at);
-    for g in [selected, hovered].into_iter().flatten() {
-        let (row, col) = (g / 13, g % 13);
-        let r = Rect::from_min_size(rect.min + vec2(col as f32 * cell, row as f32 * cell), vec2(cell, cell));
+    for g in [selected, hovered].into_iter().flatten().filter(|&g| g < NUM_CLASSES) {
+        let r = cell_rect(g);
         let w = if Some(g) == selected { 2.0 } else { 1.0 };
         painter.rect_stroke(r.expand(0.5), 3.0, Stroke::new(w as f32, Color32::WHITE), StrokeKind::Outside);
     }

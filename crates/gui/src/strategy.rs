@@ -59,20 +59,62 @@ pub fn strategy_cells(d: &NodeData, classes: &[Option<ClassStrategy>]) -> Vec<Gr
         .collect()
 }
 
-pub fn ev_cells(d: &NodeData, classes: &[Option<ClassStrategy>]) -> Vec<GridCell> {
-    let scale = (d.pot as f32 * 0.6).max(100.0);
+/// The range's average EV playing the mix (combo-weighted over classes)
+/// and the largest distance of a class from it (at least 0.1bb).
+pub fn ev_spread(classes: &[Option<ClassStrategy>]) -> (f32, f32) {
+    let (mut w, mut sum) = (0f64, 0f64);
+    for c in classes.iter().flatten() {
+        w += c.combos as f64;
+        sum += c.combos as f64 * c.mixed_ev as f64;
+    }
+    let mean = if w > 0.0 { (sum / w) as f32 } else { 0.0 };
+    let spread = classes.iter().flatten().map(|c| (c.mixed_ev - mean).abs()).fold(0f32, f32::max);
+    (mean, spread.max(0.1 * trainer::fmt::BB as f32))
+}
+
+/// EV per class, colored by how it compares with the range's average:
+/// green above, red below, gray near it (so differences show even when
+/// every hand is ahead or behind).
+pub fn ev_cells(classes: &[Option<ClassStrategy>]) -> Vec<GridCell> {
+    let (mean, spread) = ev_spread(classes);
     classes
         .iter()
         .map(|c| match c {
             Some(c) => GridCell {
                 fill: 1.0,
                 mix: Vec::new(),
-                solid: Some(widgets::ev_color(c.mixed_ev, scale)),
+                solid: Some(widgets::ev_color(c.mixed_ev - mean, spread)),
                 sub: Some(short_bb(c.mixed_ev)),
             },
             None => GridCell::default(),
         })
         .collect()
+}
+
+/// Under the EV grid: what the colors mean.
+pub fn ev_legend(ui: &mut egui::Ui, classes: &[Option<ClassStrategy>], width: f32) {
+    let (mean, spread) = ev_spread(classes);
+    let steps = 32;
+    let segs: Vec<(f32, Color32)> = (0..steps)
+        .map(|i| {
+            let t = -1.0 + 2.0 * (i as f32 + 0.5) / steps as f32;
+            (1.0, widgets::ev_color(t * spread, spread))
+        })
+        .collect();
+    widgets::mix_bar(ui, &segs, vec2(width, 12.0));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), egui::Sense::hover());
+    let font = egui::FontId::proportional(12.5);
+    let p = ui.painter();
+    p.text(rect.left_center(), egui::Align2::LEFT_CENTER, "⬅ worse than average", font.clone(), theme::WEAK);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("average {}", ev_text(mean)),
+        font.clone(),
+        theme::TEXT,
+    );
+    p.text(rect.right_center(), egui::Align2::RIGHT_CENTER, "better than average ➡", font, theme::WEAK);
+    ui.label(widgets::small_weak("Each cell: the hand's EV playing the solver's mix, in bb."));
 }
 
 /// A range: each cell filled to the share of its live combos in range.
@@ -124,12 +166,11 @@ pub fn class_tooltip(ui: &mut egui::Ui, d: &NodeData, class: usize, c: Option<&C
 }
 
 /// The whole range's mix: a wide bar and one row per action.
-pub fn range_summary(ui: &mut egui::Ui, d: &NodeData) {
+pub fn range_summary(ui: &mut egui::Ui, d: &NodeData, width: f32) {
     let freq = d.hands.range_strategy();
     let combos = d.hands.range_combos();
     let segs: Vec<(f32, Color32)> = freq.iter().enumerate().map(|(a, &f)| (f as f32, d.color(a))).collect();
-    let w = ui.available_width().min(560.0);
-    widgets::mix_bar(ui, &segs, vec2(w, 16.0));
+    widgets::mix_bar(ui, &segs, vec2(width.min(ui.available_width()), 16.0));
     ui.horizontal_wrapped(|ui| {
         for (a, l) in d.labels.iter().enumerate() {
             widgets::swatch(ui, d.color(a));
@@ -247,7 +288,7 @@ pub fn class_panel(
                 ui.label(widgets::small_weak(reach));
                 let mut ev = format!("EV {}", ev_text(r.mixed_ev));
                 if let Some((_, who)) = actual.filter(|_| is_actual) {
-                    ev.push_str(&format!("  ← {who}"));
+                    ev.push_str(&format!("  ⬅ {who}"));
                 }
                 ui.label(RichText::new(ev).color(if is_actual { theme::GOLD } else { theme::TEXT }));
                 ui.end_row();

@@ -130,7 +130,11 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_fill = PANEL;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.bg_fill = WIDGET;
+    // bg_fill draws checkboxes, radio buttons and slider rails: lighter
+    // than buttons (weak_bg_fill), with an outline, so they read as controls.
+    v.widgets.inactive.bg_fill = Color32::from_rgb(60, 67, 82);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 100, 118));
+    v.widgets.inactive.fg_stroke = Stroke::new(1.5_f32, TEXT);
     v.widgets.inactive.weak_bg_fill = WIDGET;
     v.widgets.inactive.corner_radius = CornerRadius::same(5);
     v.widgets.hovered.bg_fill = Color32::from_rgb(56, 63, 78);

@@ -629,7 +629,7 @@ fn mode_cards(app: &mut App, ui: &mut egui::Ui) {
             ),
             (
                 Mode::Study,
-                "◆  Solver study",
+                "🔍  Solver study",
                 "Click through preflop charts and solver strategies in any spot.",
             ),
         ] {

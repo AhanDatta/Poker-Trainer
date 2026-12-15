@@ -147,8 +147,8 @@ impl Verdict {
 
     pub fn symbol(self) -> &'static str {
         match self {
-            Verdict::Best => "✓",
-            Verdict::Good => "✓",
+            Verdict::Best => "✔",
+            Verdict::Good => "✔",
             Verdict::Inaccuracy => "?!",
             Verdict::Mistake => "?",
             Verdict::Blunder => "??",

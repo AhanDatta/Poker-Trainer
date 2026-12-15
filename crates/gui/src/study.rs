@@ -1054,7 +1054,7 @@ fn postflop(st: &mut StudyState, ctx: &egui::Context) {
                 let data = NodeData { hands: h, actions: &v.actions, labels: &v.labels, board: &board, pot: v.pot };
                 let classes = data.classes();
                 if st.view == GridView::Ev {
-                    (strategy::ev_cells(&data, &classes), format!("{}: EV of each hand playing the mix (bb)", spot.names[actor]), true)
+                    (strategy::ev_cells(&classes), format!("{}: EV of each hand playing the mix (bb)", spot.names[actor]), true)
                 } else {
                     (
                         strategy::strategy_cells(&data, &classes),
@@ -1089,13 +1089,18 @@ fn postflop(st: &mut StudyState, ctx: &egui::Context) {
         ui.label(widgets::small_weak(title));
         let avail = ui.available_height() - 90.0;
         let out = widgets::hand_grid(ui, &cells, Some(st.cursor), &[], avail.clamp(260.0, 660.0));
+        let width = out.response.rect.width();
         if let (true, Some(v), Some(h)) = (data_ok, &view, &hands) {
             let data = NodeData { hands: h, actions: &v.actions, labels: &v.labels, board: &board, pot: v.pot };
             if let Some(g) = out.hovered {
                 let classes = data.classes();
                 out.response.on_hover_ui_at_pointer(|ui| strategy::class_tooltip(ui, &data, g, classes[g].as_ref()));
             }
-            strategy::range_summary(ui, &data);
+            if st.view == GridView::Ev {
+                strategy::ev_legend(ui, &data.classes(), width);
+            } else {
+                strategy::range_summary(ui, &data, width);
+            }
         }
         if let Some(g) = out.clicked {
             st.cursor = g;

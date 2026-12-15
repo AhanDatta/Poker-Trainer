@@ -2,15 +2,19 @@
 //! keys and colors, grid hit-testing, random cards, range text and class
 //! indices.
 
-use crate::strategy::{class_of, valid_class};
+use crate::review::{next_mistake, CoachItem};
+use crate::strategy::{class_of, ev_cells, ev_spread, valid_class};
 use crate::study::{random_cards, range_text};
+use crate::table::{board_cards, table_layout, SeatLayout, BET_SIZE, DEALER_SIZE, POT_LABEL};
 use crate::theme::action_color;
-use crate::widgets::{action_keys, grid_index_at};
+use crate::widgets::{action_keys, card_token, grid_index_at, Job};
 use egui::{pos2, vec2, Rect};
 use holdem::combo::{combo_cards, HandClass, COMBO_CLASS, NUM_CLASSES, NUM_COMBOS};
 use holdem::{Action, BetSize, Card, CardSet, Range};
 use proptest::prelude::*;
 use std::collections::HashSet;
+use trainer::nodes::ClassStrategy;
+use trainer::Verdict;
 
 fn bet_size(raises: bool) -> impl Strategy<Value = BetSize> {
     let pot = (1u32..=1000).prop_map(|p| BetSize::Pot(p as f64 / 100.0));
@@ -41,7 +45,8 @@ fn actions() -> impl Strategy<Value = Vec<Action>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    // 256 cases; PROPTEST_CASES=N for more.
+    #![proptest_config(ProptestConfig::default())]
 
     /// The sizes editor's text (sizes joined by ", ", or plain numbers)
     /// parses back to the same sizes.
@@ -119,27 +124,200 @@ proptest! {
     }
 
     /// Every point of the grid maps to the cell drawn there; points
-    /// outside map to nothing.
+    /// outside map to nothing (cells may be wider than tall).
     #[test]
-    fn grid_hit_testing(x0 in -500.0f32..500.0, y0 in -500.0f32..500.0, side in 1.0f32..1500.0, fx in -0.2f32..1.2, fy in -0.2f32..1.2) {
-        let rect = Rect::from_min_size(pos2(x0, y0), vec2(side, side));
-        let p = pos2(x0 + fx * side, y0 + fy * side);
+    fn grid_hit_testing(
+        x0 in -500.0f32..500.0,
+        y0 in -500.0f32..500.0,
+        w in 1.0f32..1500.0,
+        aspect in 0.5f32..1.0,
+        fx in -0.2f32..1.2,
+        fy in -0.2f32..1.2,
+    ) {
+        let h = w * aspect;
+        let rect = Rect::from_min_size(pos2(x0, y0), vec2(w, h));
+        let p = pos2(x0 + fx * w, y0 + fy * h);
         let got = grid_index_at(rect, p);
         if rect.contains(p) {
             let g = got.expect("inside the grid");
             prop_assert!(g < NUM_CLASSES);
-            let cell = side / 13.0;
+            let (cw, ch) = (w / 13.0, h / 13.0);
             let (row, col) = ((g / 13) as f32, (g % 13) as f32);
-            let slack = 1e-3 * side;
-            prop_assert!(p.x >= x0 + col * cell - slack && p.x <= x0 + (col + 1.0) * cell + slack, "{:?} col {}", p, col);
-            prop_assert!(p.y >= y0 + row * cell - slack && p.y <= y0 + (row + 1.0) * cell + slack, "{:?} row {}", p, row);
+            let (sx, sy) = (1e-3 * w, 1e-3 * h);
+            prop_assert!(p.x >= x0 + col * cw - sx && p.x <= x0 + (col + 1.0) * cw + sx, "{:?} col {}", p, col);
+            prop_assert!(p.y >= y0 + row * ch - sy && p.y <= y0 + (row + 1.0) * ch + sy, "{:?} row {}", p, row);
         } else {
             prop_assert_eq!(got, None);
         }
     }
 
+    /// The grid fits the space (beyond its 240-point minimum), is at most
+    /// the given height, never taller than wide, and its cells are at most
+    /// 1.5 times as wide as tall.
+    #[test]
+    fn grid_size_fits(aw in 0.0f32..3000.0, ah in 0.0f32..3000.0, max_h in 200.0f32..900.0) {
+        let s = crate::widgets::grid_size(vec2(aw, ah), max_h);
+        prop_assert!(s.x >= 240.0 && s.y >= 200.0f32.min(240.0));
+        prop_assert!(s.x <= aw.max(240.0) + 1e-3);
+        prop_assert!(s.y <= ah.min(max_h).max(240.0) + 1e-3);
+        prop_assert!(s.y <= s.x + 1e-3);
+        prop_assert!(s.x <= 1.5 * s.y.max(240.0) + 1e-3);
+    }
+
     /// Random cards are distinct, avoid the dead cards, and are as many as
     /// asked for (or every live card).
+    /// EV colors follow EV: a better hand is never redder than a worse one,
+    /// hands above the range's average are green and those below red.
+    #[test]
+    fn ev_colors_follow_ev(cells in prop::collection::vec(prop::option::of((0.0f32..6.0, -5000.0f32..5000.0)), 1..40)) {
+        let classes: Vec<Option<ClassStrategy>> = cells
+            .iter()
+            .map(|c| c.map(|(combos, ev)| ClassStrategy { combos, live: 6, freq: vec![1.0], ev: vec![ev], mixed_ev: ev }))
+            .collect();
+        let (mean, spread) = ev_spread(&classes);
+        let present: Vec<&ClassStrategy> = classes.iter().flatten().collect();
+        if present.iter().any(|c| c.combos > 0.0) {
+            let lo = present.iter().map(|c| c.mixed_ev).fold(f32::INFINITY, f32::min);
+            let hi = present.iter().map(|c| c.mixed_ev).fold(f32::NEG_INFINITY, f32::max);
+            prop_assert!(mean >= lo - 1e-2 && mean <= hi + 1e-2, "mean {} outside [{}, {}]", mean, lo, hi);
+        }
+        prop_assert!(spread >= 10.0);
+        let out = ev_cells(&classes);
+        prop_assert_eq!(out.len(), classes.len());
+        let greenness = |c: egui::Color32| c.g() as i32 - c.r() as i32;
+        let mut pairs: Vec<(f32, i32)> = Vec::new();
+        for (cell, class) in out.iter().zip(&classes) {
+            match class {
+                Some(c) => {
+                    let color = cell.solid.expect("EV cells are solid");
+                    let g = greenness(color);
+                    if c.mixed_ev > mean + 0.2 * spread {
+                        prop_assert!(g > 0, "{} above the mean {} but not green: {:?}", c.mixed_ev, mean, color);
+                    }
+                    if c.mixed_ev < mean - 0.2 * spread {
+                        prop_assert!(g < 0, "{} below the mean {} but not red: {:?}", c.mixed_ev, mean, color);
+                    }
+                    pairs.push((c.mixed_ev, g));
+                }
+                None => prop_assert!(cell.solid.is_none()),
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for w in pairs.windows(2) {
+            prop_assert!(w[0].1 <= w[1].1 + 1, "EV {} greener than EV {}", w[0].0, w[1].0);
+        }
+    }
+
+    /// At any window size and table size, seats don't run into each other
+    /// or the board, every bet sits on the felt in front of its own seat,
+    /// and nothing leaves the table area.
+    #[test]
+    fn table_layout_has_no_collisions(n in 2usize..=9, w in 760.0f32..2600.0, h in 540.0f32..1600.0) {
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+        let t = table_layout(full, n);
+        let felt = t.felt;
+        prop_assert!(full.contains_rect(felt));
+        prop_assert_eq!(t.seats.len(), n);
+        let board = board_cards(felt);
+        let label = Rect::from_center_size(pos2(felt.center().x, board[0].top() - POT_LABEL.y / 2.0), POT_LABEL);
+        // The board cards and the label (not their bounding box).
+        let on_board = |r: Rect| board.iter().chain([&label]).any(|b| b.intersects(r));
+        let bet_box = |l: &SeatLayout| Rect::from_center_size(l.bet, BET_SIZE * t.scale);
+        let dealer_box = |l: &SeatLayout| Rect::from_center_size(l.dealer, DEALER_SIZE);
+        let parts = |l: &SeatLayout| [l.plate, l.cards[0], l.cards[1]];
+        for (i, a) in t.seats.iter().enumerate() {
+            for r in parts(a).iter().chain([&bet_box(a), &dealer_box(a)]) {
+                prop_assert!(full.contains_rect(*r), "seat {} of {}: {:?} leaves {:?}", i, n, r, full);
+            }
+            prop_assert!(felt.contains_rect(bet_box(a)), "seat {} of {}: bet {:?} off the felt {:?}", i, n, a.bet, felt);
+            prop_assert!(!on_board(bet_box(a)), "seat {} of {}: bet {:?} on the board", i, n, bet_box(a));
+            prop_assert!(!on_board(dealer_box(a)), "seat {} of {}: dealer button on the board", i, n);
+            for r in parts(a) {
+                prop_assert!(!on_board(r), "seat {} of {}: {:?} on the board", i, n, r);
+                prop_assert!(!bet_box(a).intersects(r), "seat {} of {}: bet on its own seat", i, n);
+                prop_assert!(!dealer_box(a).intersects(r), "seat {} of {}: dealer button on its own seat", i, n);
+            }
+            prop_assert!(!dealer_box(a).intersects(bet_box(a)));
+            // Each bet is nearer its own plate than any other plate.
+            let own = a.plate.distance_to_pos(a.bet);
+            for (j, b) in t.seats.iter().enumerate().filter(|(j, _)| *j != i) {
+                prop_assert!(b.plate.distance_to_pos(a.bet) > own, "{}-handed {}x{}: seat {}'s bet is nearer seat {}", n, w, h, i, j);
+                for r in parts(a).iter().chain([&bet_box(a), &dealer_box(a)]) {
+                    for q in parts(b).iter().chain([&bet_box(b), &dealer_box(b)]) {
+                        prop_assert!(!r.intersects(*q), "{}-handed {}x{}: seat {} {:?} hits seat {} {:?}", n, w, h, i, r, j, q);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Card names in log text become cards; nothing else changes.
+    #[test]
+    fn log_text_cards(words in prop::collection::vec(prop_oneof![
+        Just("Ah".to_string()), Just("Td".to_string()), Just("2c".to_string()), Just("Ks,".to_string()),
+        Just("(pot".to_string()), Just("5bb)".to_string()), Just("As".to_string()), Just("Ahh".to_string()),
+        Just("xAh".to_string()), Just("calls".to_string()), Just("9s".to_string()), "[a-zA-Z0-9]{1,5}",
+    ], 0..12)) {
+        let text = words.join(" ");
+        let job = Job::new(14.0).rich(&text, egui::Color32::WHITE).build();
+        let mut expect = String::new();
+        let mut cards = 0;
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 { expect.push(' '); }
+            match card_token(w) {
+                Some((c, len)) => {
+                    expect.push(c.rank_char());
+                    expect.push(crate::theme::suit_symbol(c.suit()));
+                    expect.push_str(&w[len..]);
+                    cards += 1;
+                }
+                None => expect.push_str(w),
+            }
+        }
+        prop_assert_eq!(&job.text, &expect);
+        let colored = job.sections.iter().filter(|s| s.format.color != egui::Color32::WHITE).count();
+        prop_assert_eq!(colored, cards);
+    }
+
+    /// Next mistake: from anywhere, pressing it repeatedly visits every
+    /// decision graded Inaccuracy or worse once, worst first, then wraps.
+    #[test]
+    fn next_mistake_cycles(verdicts in prop::collection::vec(0u8..5, 0..10), start in prop::option::of(0usize..12)) {
+        let all = [Verdict::Best, Verdict::Good, Verdict::Inaccuracy, Verdict::Mistake, Verdict::Blunder];
+        let items: Vec<CoachItem> = verdicts
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| CoachItem {
+                sel: (k / 3, k % 3),
+                street: holdem::Street::Flop,
+                label: format!("a{k}"),
+                verdict: all[v as usize],
+                loss: 0.0,
+                loss_pct: 0.0,
+            })
+            .collect();
+        let bad: Vec<(usize, usize)> = items.iter().filter(|i| i.verdict >= Verdict::Inaccuracy).map(|i| i.sel).collect();
+        let cur = start.map(|k| (k / 3, k % 3));
+        let first = next_mistake(&items, cur);
+        if bad.is_empty() {
+            prop_assert_eq!(first, None);
+        } else {
+            let mut seen = vec![first.unwrap()];
+            for _ in 1..bad.len() {
+                seen.push(next_mistake(&items, seen.last().copied()).unwrap());
+            }
+            let mut sorted = seen.clone();
+            sorted.sort();
+            let mut expect = bad.clone();
+            expect.sort();
+            prop_assert_eq!(sorted, expect, "each mistake once");
+            prop_assert_eq!(next_mistake(&items, seen.last().copied()), Some(seen[0]), "wraps around");
+            if !bad.contains(&cur.unwrap_or((99, 99))) {
+                prop_assert_eq!(seen[0], bad[0], "starts with the worst");
+            }
+        }
+    }
+
     #[test]
     fn random_cards_are_live_and_distinct(dead in any::<u64>(), n in 0usize..60) {
         let dead = CardSet(dead & ((1u64 << 52) - 1));
@@ -180,4 +358,92 @@ fn class_indices() {
         assert!(HandClass::from_grid_index(g).combos().contains(&c), "{a}{b}");
     }
     assert!(!valid_class(NUM_CLASSES));
+}
+
+/// Text in string and char literals of a Rust source (comments skipped).
+fn literals(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                let mut s = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        c => s.push(c),
+                    }
+                }
+                out.push(s);
+            }
+            // A char literal (not a lifetime): 'x' or '\n'.
+            '\'' => {
+                let mut look = chars.clone();
+                let (a, b) = (look.next(), look.next());
+                if a != Some('\\') && b == Some('\'') {
+                    out.push(a.unwrap().to_string());
+                    chars.next();
+                    chars.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Every character the GUI draws from literals is in egui's fonts (a
+/// missing one renders as an empty box, as ✓ and ◆ once did).
+#[test]
+fn every_label_glyph_is_in_the_fonts() {
+    let sources = [
+        ("app.rs", include_str!("app.rs")),
+        ("history.rs", include_str!("history.rs")),
+        ("review.rs", include_str!("review.rs")),
+        ("score.rs", include_str!("score.rs")),
+        ("setup.rs", include_str!("setup.rs")),
+        ("sizes.rs", include_str!("sizes.rs")),
+        ("strategy.rs", include_str!("strategy.rs")),
+        ("study.rs", include_str!("study.rs")),
+        ("table.rs", include_str!("table.rs")),
+        ("theme.rs", include_str!("theme.rs")),
+        ("widgets.rs", include_str!("widgets.rs")),
+        // Trainer text shown in the GUI (notes, verdicts, labels).
+        ("trainer review.rs", include_str!("../../trainer/src/review.rs")),
+        ("trainer nodes.rs", include_str!("../../trainer/src/nodes.rs")),
+        ("trainer fmt.rs", include_str!("../../trainer/src/fmt.rs")),
+        ("trainer scoring.rs", include_str!("../../trainer/src/scoring.rs")),
+        ("trainer study.rs", include_str!("../../trainer/src/study.rs")),
+        ("trainer hand.rs", include_str!("../../trainer/src/hand.rs")),
+    ];
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |_| {});
+    let mut missing = std::collections::BTreeMap::<char, Vec<&str>>::new();
+    ctx.fonts_mut(|f| {
+        for (name, src) in sources {
+            for lit in literals(src) {
+                for c in lit.chars().filter(|c| !c.is_ascii()) {
+                    for font in [egui::FontId::proportional(14.0), egui::FontId::monospace(14.0)] {
+                        if !f.has_glyph(&font, c) {
+                            let v = missing.entry(c).or_default();
+                            if !v.contains(&name) {
+                                v.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    assert!(missing.is_empty(), "glyphs missing from the fonts: {missing:?}");
 }

@@ -136,6 +136,42 @@ fn setup_play_review_export() {
     assert!(has(&h, "Strategy"), "Strategy");
     assert!(has(&h, "Explore in Study ↗"), "Explore in Study ↗");
 
+    // The coach strip: every graded hero decision of the solve once, worst
+    // first; M jumps to the worst mistake.
+    assert!(has(&h, "Your decisions"), "Your decisions");
+    let (items, hero_graded) = {
+        let app = h.state();
+        let hand = app.review_hand().unwrap();
+        let streets = hand.streets().unwrap();
+        let v = streets.iter().map(|s| s.variant).min_by_key(|v| *v as u8).unwrap();
+        let f: Vec<_> = streets.iter().filter(|s| s.variant == v).collect();
+        let status = hand.review().unwrap().status();
+        let graded = status.decisions.iter().filter(|d| d.variant == v).count();
+        (poker_trainer::review::coach_items(hand.hero, &f, &status.decisions), graded)
+    };
+    assert_eq!(items.len(), hero_graded, "one entry per graded decision");
+    assert!(items.windows(2).all(|w| w[0].loss_pct >= w[1].loss_pct), "worst first");
+    let before = h.state().review.sel;
+    let expect = poker_trainer::review::next_mistake(&items, before);
+    h.key_press(Key::M);
+    h.run_steps(2);
+    match expect {
+        Some(sel) => assert_eq!(h.state().review.sel, Some(sel), "M shows the next mistake"),
+        None => {
+            assert_eq!(h.state().review.sel, before);
+            assert!(!has(&h, "Next mistake"), "no button without mistakes");
+        }
+    }
+    let last = items.last().unwrap().sel;
+    let label = format!("{} {}", items.last().unwrap().street.name(), items.last().unwrap().label);
+    h.query_all_by_label_contains(&label).last().expect("a coach entry").click();
+    h.run_steps(2);
+    let sel = h.state().review.sel.unwrap();
+    assert!(
+        items.iter().any(|i| i.sel == sel && i.label == items.last().unwrap().label),
+        "{sel:?} vs {last:?}"
+    );
+
     // The whole-range bar and the grid come from the same numbers: the
     // reach-weighted average of the class mixes is the range mix.
     {
@@ -501,4 +537,86 @@ fn review_stays_on_its_hand_and_settings_wait_for_the_hand() {
     h.state_mut().new_session();
     assert_eq!(h.state().session.history.len(), hands, "same session");
     assert_eq!(h.state().current().map(|x| x.id), Some(live), "the hand in play is kept");
+}
+
+#[test]
+fn history_filters_and_score_states() {
+    let app = App::new(Session::new(quick_cfg(6)).unwrap(), "/nonexistent/x.toml".into());
+    let mut h = harness(app);
+    h.run_steps(2);
+    // Before any hand: the score explains itself.
+    h.state_mut().goto(Screen::Score);
+    h.run_steps(2);
+    assert!(has(&h, "No graded decisions yet"), "empty grades");
+    assert!(has(&h, "not enough data yet"), "empty score");
+
+    h.state_mut().play();
+    play_reviewed(&mut h, 2);
+    // Let the last hand settle into the history.
+    h.state_mut().start_hand();
+    for _ in 0..50 {
+        frame(&mut h);
+    }
+    h.state_mut().goto(Screen::History);
+    h.run_steps(2);
+    assert!(has(&h, "Your decisions"), "grades column");
+    let (all, with_mistakes, pos) = {
+        let app = h.state();
+        let hist = &app.session.history;
+        let all = poker_trainer::history::listed(hist, &Default::default());
+        let f = poker_trainer::history::HistoryFilter { mistakes_only: true, position: None };
+        let bad = poker_trainer::history::listed(hist, &f);
+        let pos = hist[0].state.position_name(hist[0].hero).to_string();
+        (all, bad, pos)
+    };
+    assert_eq!(all.len(), h.state().session.history.len());
+    assert!(all.windows(2).all(|w| w[0] > w[1]), "newest first");
+    for &i in &with_mistakes {
+        let g = poker_trainer::history::hand_grades(&h.state().session.history[i]);
+        assert!(g.iter().any(|g| g.verdict >= trainer::Verdict::Inaccuracy));
+    }
+    click(&h, "With mistakes");
+    h.run_steps(2);
+    assert!(h.state().history_filter.mistakes_only);
+    assert!(has(&h, &format!("{} of {} hands", with_mistakes.len(), all.len())));
+    if with_mistakes.is_empty() {
+        assert!(has(&h, "No hands match"));
+        click(&h, "Show all hands");
+        h.run_steps(2);
+        assert!(!h.state().history_filter.mistakes_only);
+    } else {
+        click(&h, "All hands");
+        h.run_steps(2);
+    }
+    // Position filter keeps only that seat's hands.
+    h.state_mut().history_filter.position = Some(pos.clone());
+    h.run_steps(2);
+    let shown = poker_trainer::history::listed(&h.state().session.history, &h.state().history_filter);
+    assert!(!shown.is_empty());
+    for &i in &shown {
+        let x = &h.state().session.history[i];
+        assert_eq!(x.state.position_name(x.hero), pos);
+    }
+    h.state_mut().history_filter = Default::default();
+    h.run_steps(2);
+    // Clicking a row (its hand number) opens that hand's review.
+    let reviewed = all.iter().copied().find(|&i| h.state().session.history[i].review().is_some()).unwrap();
+    let id = h.state().session.history[reviewed].id;
+    click(&h, &format!("#{id}"));
+    h.run_steps(3);
+    assert_eq!(h.state().screen, Screen::Review);
+    assert_eq!(h.state().review_hand().map(|x| x.id), Some(id));
+
+    // The score's grade counts match the session's.
+    h.state_mut().goto(Screen::Score);
+    h.run_steps(2);
+    let st = h.state().session.stats();
+    assert!(st.decisions > 0);
+    assert!(has(&h, "Your grades"));
+    let best = st.verdicts.get(&trainer::Verdict::Best).copied().unwrap_or(0);
+    assert!(has(&h, &format!("Best {best}")), "Best {best}");
+    assert!(has(&h, &format!("{} decision", st.decisions)));
+    if h.state().session.report().is_none_or(|r| r.decisions < 20) {
+        assert!(has(&h, "not enough data yet"));
+    }
 }

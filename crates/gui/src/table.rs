@@ -3,8 +3,8 @@
 
 use crate::app::{App, Screen};
 use crate::theme;
-use crate::widgets::{self, bb, paint_card};
-use egui::{pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, StrokeKind};
+use crate::widgets::{self, bb, paint_card, Job};
+use egui::{pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use holdem::{Action, Street};
 use trainer::LiveHand;
 
@@ -13,11 +13,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.start_hand();
     }
     keys(app);
-    egui::SidePanel::right("log").default_width(310.0).min_width(220.0).show(ctx, |ui| {
+    let mut cmd = None;
+    egui::SidePanel::right("log").default_width(320.0).min_width(240.0).show(ctx, |ui| {
         if let Some(hand) = app.current() {
-            log_panel(ui, hand);
+            cmd = log_panel(ui, hand);
         }
     });
+    if cmd == Some('r') {
+        app.open_review(None);
+    }
     egui::TopBottomPanel::bottom("actions")
         .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
         .show(ctx, |ui| actions_panel(app, ui));
@@ -88,15 +92,197 @@ fn seat_name(hand: &LiveHand, seat: usize, show_style: bool) -> String {
     }
 }
 
-/// Seats around an oval felt, the board and the pot in the middle.
+/// Where the felt goes in `full`: a stadium of fixed proportions, centered,
+/// leaving room around it for the seats.
+pub fn felt_rect(full: Rect) -> Rect {
+    let avail = full.shrink2(vec2(110.0, 44.0));
+    let w = avail.width().min(avail.height() * 1.8).clamp(320.0, 1040.0);
+    // Taller than 1.8:1 on a narrow area: the seats need the height.
+    let h = (w / 1.8).max(avail.height().min(310.0)).min(avail.height()).max(160.0);
+    Rect::from_center_size(full.center(), vec2(w, h))
+}
+
+/// Seat centers on the felt's rail: the hero (k = 0) at the bottom, then
+/// clockwise.
+pub fn seat_points(rect: Rect, n: usize) -> Vec<Pos2> {
+    let center = rect.center();
+    let (rx, ry) = (rect.width() / 2.0, rect.height() / 2.0);
+    (0..n)
+        .map(|k| {
+            let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / n as f32;
+            pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
+        })
+        .collect()
+}
+
+/// Room above the board for the street and pot line.
+pub const POT_LABEL: Vec2 = vec2(200.0, 26.0);
+
+/// The five board cards, centered on the felt.
+pub fn board_cards(rect: Rect) -> [Rect; 5] {
+    let ch = (rect.height() * 0.2).clamp(44.0, 96.0);
+    let cw = ch * 0.72;
+    let gap = ch * 0.1;
+    let total_w = 5.0 * cw + 4.0 * gap;
+    let c = rect.center();
+    std::array::from_fn(|i| {
+        Rect::from_min_size(pos2(c.x - total_w / 2.0 + i as f32 * (cw + gap), c.y - ch / 2.0), vec2(cw, ch))
+    })
+}
+
+/// The point where a ray from `p` (inside `r`) in direction `d` leaves `r`.
+pub fn exit_point(r: Rect, p: Pos2, d: Vec2) -> Pos2 {
+    let t = |lo: f32, hi: f32, from: f32, dir: f32| {
+        if dir > 1e-6 {
+            (hi - from) / dir
+        } else if dir < -1e-6 {
+            (lo - from) / dir
+        } else {
+            f32::INFINITY
+        }
+    };
+    let s = t(r.left(), r.right(), p.x, d.x).min(t(r.top(), r.bottom(), p.y, d.y)).max(0.0);
+    if s.is_finite() {
+        p + d * s
+    } else {
+        p
+    }
+}
+
+/// One seat's layout: the nameplate, the hole cards (on the side facing
+/// the middle of the table) and the bet (in front of both).
+/// Room a bet label (chip and amount) takes at full scale.
+pub const BET_SIZE: Vec2 = vec2(80.0, 24.0);
+/// Room the dealer button takes.
+pub const DEALER_SIZE: Vec2 = vec2(22.0, 22.0);
+
+/// One seat's layout: the nameplate, the hole cards (on the side facing
+/// the middle of the table) and the bet (in front of both).
+pub struct SeatLayout {
+    pub plate: Rect,
+    pub cards: [Rect; 2],
+    pub bet: Pos2,
+    pub dealer: Pos2,
+}
+
+/// The whole table in `full`: the felt, how big the seats are drawn, and
+/// every seat (the hero first, then clockwise).
+pub struct TableLayout {
+    pub felt: Rect,
+    pub scale: f32,
+    pub seats: Vec<SeatLayout>,
+}
+
+/// How big the seats are drawn (1 = full size): smaller on a small felt
+/// or a full table.
+pub fn seat_scale(felt: Rect, n: usize) -> f32 {
+    let s = (felt.height() / 420.0).min(felt.width() / 760.0);
+    if n > 6 {
+        (s * 0.88).clamp(0.66, 1.0)
+    } else {
+        s.clamp(0.72, 1.0)
+    }
+}
+
+fn rotate(v: Vec2, deg: f32) -> Vec2 {
+    let (sn, cs) = deg.to_radians().sin_cos();
+    vec2(v.x * cs - v.y * sn, v.x * sn + v.y * cs)
+}
+
+pub fn table_layout(full: Rect, n: usize) -> TableLayout {
+    let felt = felt_rect(full);
+    let s = seat_scale(felt, n);
+    let center = felt.center();
+    let board = board_cards(felt);
+    let label = Rect::from_center_size(pos2(center.x, board[0].top() - POT_LABEL.y / 2.0), POT_LABEL);
+    // Plates and cards.
+    let mut seats: Vec<(Pos2, Rect, [Rect; 2], Vec2)> = Vec::new();
+    for (k, p) in seat_points(felt, n).into_iter().enumerate() {
+        let is_hero = k == 0;
+        let plate =
+            Rect::from_center_size(p, if is_hero { vec2(200.0, 52.0) } else { vec2(168.0, 48.0) } * s);
+        let ch = if is_hero { 96.0 } else { 56.0 } * s;
+        let cw = ch * 0.72;
+        let gap = 4.0;
+        let to_mid = center - p;
+        let (x0, y) = if !is_hero && to_mid.y.abs() < 0.3 * felt.height() / 2.0 {
+            // Level with the middle: cards beside the plate, toward the middle.
+            let x0 = if to_mid.x > 0.0 { plate.right() + gap } else { plate.left() - 2.0 * (cw + gap) };
+            (x0, p.y - ch / 2.0)
+        } else {
+            // Cards above the plate on the lower half, below it on the upper.
+            (p.x - cw - gap / 2.0, if to_mid.y < 0.0 { plate.top() - gap - ch } else { plate.bottom() + gap })
+        };
+        let cards = [
+            Rect::from_min_size(pos2(x0, y), vec2(cw, ch)),
+            Rect::from_min_size(pos2(x0 + cw + gap, y), vec2(cw, ch)),
+        ];
+        // Bets go toward the middle: straight in from the sides, mostly
+        // vertically from the others (clear of the board).
+        let side = to_mid.x.abs() > 0.8 * felt.width() / 2.0;
+        let d = vec2(to_mid.x * if side { 1.0 } else { 0.35 }, to_mid.y).normalized();
+        seats.push((p, plate, cards, if d.is_finite() { d } else { vec2(0.0, -1.0) }));
+    }
+    let mut taken: Vec<Rect> = board.iter().copied().chain([label]).collect();
+    for (_, plate, cards, _) in &seats {
+        taken.extend([*plate, cards[0], cards[1]]);
+    }
+    let free =
+        |r: Rect, taken: &[Rect], area: Rect| area.contains_rect(r) && !taken.iter().any(|t| t.intersects(r));
+    let bet_size = BET_SIZE * s;
+    let plates: Vec<Rect> = seats.iter().map(|x| x.1).collect();
+    // A bet reads as a seat's when no other plate is nearer.
+    let nearest = |c: Pos2, own: Rect| {
+        let d = own.distance_to_pos(c);
+        plates.iter().all(|q| *q == own || q.distance_to_pos(c) > d)
+    };
+    let mut out = Vec::new();
+    for (p, plate, cards, d) in &seats {
+        let all = plate.union(cards[0]).union(cards[1]);
+        // The first free spot near the seat, trying straight in first.
+        let mut bet = None;
+        'search: for extra in [0.0, 14.0, 28.0, 42.0] {
+            for deg in [0.0, 25.0, -25.0, 50.0, -50.0, 75.0, -75.0, 100.0, -100.0, 125.0, -125.0] {
+                let dr = rotate(*d, deg);
+                let c = exit_point(all.expand2(bet_size / 2.0 + vec2(6.0, 6.0)), *p, dr) + dr * extra;
+                let r = Rect::from_center_size(c, bet_size);
+                if free(r, &taken, felt.shrink(6.0)) && nearest(c, *plate) {
+                    bet = Some(c);
+                    break 'search;
+                }
+            }
+        }
+        let bet = bet.unwrap_or_else(|| exit_point(all.expand2(bet_size / 2.0 + vec2(6.0, 6.0)), *p, *d));
+        taken.push(Rect::from_center_size(bet, bet_size));
+        // The dealer button: outer side of the plate, else the inner side,
+        // else above or below it.
+        let outer = if p.x < center.x - 1.0 { -1.0 } else { 1.0 };
+        let half = plate.width() / 2.0 + 16.0;
+        let tries = [
+            *p + vec2(outer * half, 0.0),
+            *p - vec2(outer * half, 0.0),
+            plate.center_top() + vec2(plate.width() * 0.35, -14.0),
+            plate.center_bottom() + vec2(plate.width() * 0.35, 14.0),
+        ];
+        let dealer = tries
+            .into_iter()
+            .find(|&c| free(Rect::from_center_size(c, DEALER_SIZE), &taken, full))
+            .unwrap_or(tries[0]);
+        taken.push(Rect::from_center_size(dealer, DEALER_SIZE));
+        out.push(SeatLayout { plate: *plate, cards: *cards, bet, dealer });
+    }
+    TableLayout { felt, scale: s, seats: out }
+}
+
+/// Seats around the felt, the board and the pot in the middle.
 fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
     let full = ui.available_rect_before_wrap();
-    let rect = full.shrink2(vec2(100.0, 84.0));
     let painter = ui.painter_at(full);
     let st = &hand.state;
     let n = st.num_players();
-    // The table.
-    let radius = (rect.height() / 2.0).min(255.0);
+    let layout = table_layout(full, n);
+    let rect = layout.felt;
+    let radius = rect.height() / 2.0;
     painter.rect_filled(rect.expand(12.0), radius + 12.0, theme::FELT_EDGE);
     painter.rect_filled(rect, radius, theme::FELT);
     painter.rect_stroke(
@@ -106,61 +292,50 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
         StrokeKind::Inside,
     );
     let center = rect.center();
-    let (rx, ry) = (rect.width() / 2.0, rect.height() / 2.0);
-    let seat_pos = |k: usize| -> Pos2 {
-        // Hero at the bottom, then clockwise (to the hero's left first).
-        let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / n as f32;
-        pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
-    };
+    let scale = layout.scale;
+    let font = |px: f32| FontId::proportional((px * scale).max(11.0));
     let showdown = hand.is_finished() && hand.settlement().is_some_and(|s| s.showdown);
     // Board and pot.
-    let ch = (rect.height() * 0.2).clamp(46.0, 92.0);
-    let cw = ch * 0.72;
-    let gap = ch * 0.1;
-    let total_w = 5.0 * cw + 4.0 * gap;
-    let top = center.y - ch * 0.45;
-    for i in 0..5 {
-        let r =
-            Rect::from_min_size(pos2(center.x - total_w / 2.0 + i as f32 * (cw + gap), top), vec2(cw, ch));
-        paint_card(&painter, r, st.board.get(i).copied(), false);
+    let board = board_cards(rect);
+    for (i, r) in board.iter().enumerate() {
+        paint_card(&painter, *r, st.board.get(i).copied(), false);
     }
-    painter.text(
-        pos2(center.x, top - 10.0),
-        Align2::CENTER_BOTTOM,
+    // Above the board, centered: the street and the pot.
+    let top = board[0].top();
+    let street = if hand.is_finished() { "Hand over".to_string() } else { st.street.to_string() };
+    let street = painter.layout_no_wrap(street, FontId::proportional(13.0), Color32::from_white_alpha(150));
+    let pot = painter.layout_no_wrap(
         format!("Pot {}", bb(st.pot())),
         FontId::proportional(18.0),
         Color32::from_rgb(250, 230, 160),
     );
-    painter.text(
-        pos2(center.x, top + ch + 8.0),
-        Align2::CENTER_TOP,
-        if hand.is_finished() { "Hand over".to_string() } else { st.street.to_string() },
-        FontId::proportional(13.0),
-        Color32::from_white_alpha(150),
-    );
+    let x = center.x - (street.size().x + 10.0 + pot.size().x) / 2.0;
+    let y = top - 4.0;
+    painter.galley(pos2(x, y - street.size().y - 2.0), street.clone(), Color32::WHITE);
+    painter.galley(pos2(x + street.size().x + 10.0, y - pot.size().y), pot, Color32::WHITE);
     for k in 0..n {
         let seat = (hand.hero + k) % n;
-        let p = seat_pos(k);
         let is_hero = seat == hand.hero;
-        let w = if is_hero { 190.0 } else { 170.0 };
-        let box_rect = Rect::from_center_size(p, vec2(w, 56.0));
+        let lay = &layout.seats[k];
         let folded = st.folded[seat];
         let to_act = st.to_act == Some(seat) && !hand.is_finished();
-        // Hole cards above the box.
-        let hc = if is_hero { 74.0 } else { 46.0 };
-        let hw = hc * 0.72;
         let show = is_hero || (showdown && !folded);
         if !folded || is_hero {
-            for (i, c) in st.hole[seat].iter().enumerate() {
-                let x = p.x - hw - 2.0 + i as f32 * (hw + 4.0);
-                let r = Rect::from_min_size(pos2(x, box_rect.top() - hc * 0.78), vec2(hw, hc));
+            for (r, c) in lay.cards.iter().zip(st.hole[seat]) {
                 if show {
-                    paint_card(&painter, r, Some(*c), false);
+                    paint_card(&painter, *r, Some(c), false);
                 } else {
-                    paint_card(&painter, r, None, true);
+                    paint_card(&painter, *r, None, true);
+                }
+            }
+            if folded {
+                // The hero's folded cards stay visible, dimmed.
+                for r in &lay.cards {
+                    painter.rect_filled(*r, 6.0, Color32::from_black_alpha(140));
                 }
             }
         }
+        let box_rect = lay.plate;
         let fill = if folded { Color32::from_rgb(30, 33, 40) } else { theme::CARD_BG };
         painter.rect_filled(box_rect, 8.0, fill);
         let stroke = if to_act {
@@ -174,17 +349,17 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
         let alpha = if folded { 0.45 } else { 1.0 };
         let name_color = if is_hero { theme::ACCENT } else { theme::TEXT };
         painter.text(
-            box_rect.left_top() + vec2(10.0, 7.0),
+            box_rect.left_top() + vec2(10.0, 6.0) * scale,
             Align2::LEFT_TOP,
             seat_name(hand, seat, show_style),
-            FontId::proportional(14.0),
+            font(14.0),
             name_color.gamma_multiply(alpha),
         );
         painter.text(
-            box_rect.right_top() + vec2(-10.0, 7.0),
+            box_rect.right_top() + vec2(-10.0, 6.0) * scale,
             Align2::RIGHT_TOP,
             st.position_name(seat),
-            FontId::proportional(13.0),
+            font(13.0),
             theme::GOLD.gamma_multiply(alpha),
         );
         let status = if folded {
@@ -195,64 +370,88 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
             bb(st.stacks[seat])
         };
         painter.text(
-            box_rect.left_bottom() + vec2(10.0, -7.0),
+            box_rect.left_bottom() + vec2(10.0, -6.0) * scale,
             Align2::LEFT_BOTTOM,
             status,
-            FontId::proportional(15.0),
+            font(15.0),
             if st.is_all_in(seat) && !folded { theme::BAD } else { theme::TEXT.gamma_multiply(alpha) },
         );
         if let Some(s) = hand.settlement().filter(|_| hand.is_finished()) {
             let net = s.net[seat];
             if net != 0 {
                 painter.text(
-                    box_rect.right_bottom() + vec2(-10.0, -7.0),
+                    box_rect.right_bottom() + vec2(-10.0, -6.0) * scale,
                     Align2::RIGHT_BOTTOM,
                     widgets::signed_bb(net),
-                    FontId::proportional(14.0),
+                    font(15.0),
                     theme::net_color(net),
                 );
             }
         }
-        // Bet in front of the seat.
+        // The bet in front of the seat: a chip and the amount, centered.
         let commit = st.street_commit[seat];
         if commit > 0 {
-            let bp = p + (center - p) * 0.42;
-            painter.circle_filled(bp - vec2(18.0, 0.0), 8.0, Color32::from_rgb(220, 70, 70));
-            painter.circle_stroke(bp - vec2(18.0, 0.0), 8.0, Stroke::new(1.5_f32, Color32::WHITE));
-            painter.text(
-                bp - vec2(6.0, 0.0),
-                Align2::LEFT_CENTER,
-                bb(commit),
-                FontId::proportional(14.0),
-                Color32::WHITE,
-            );
+            let text = painter.layout_no_wrap(bb(commit), font(14.0), Color32::WHITE);
+            let w = 18.0 + 6.0 + text.size().x;
+            let left = lay.bet.x - w / 2.0;
+            let pill = Rect::from_min_size(pos2(left - 4.0, lay.bet.y - 12.0), vec2(w + 10.0, 24.0));
+            painter.rect_filled(pill, 12.0, Color32::from_black_alpha(110));
+            let chip = pos2(left + 9.0, lay.bet.y);
+            painter.circle_filled(chip, 8.0, Color32::from_rgb(220, 70, 70));
+            painter.circle_stroke(chip, 8.0, Stroke::new(1.5_f32, Color32::WHITE));
+            painter.galley(pos2(left + 24.0, lay.bet.y - text.size().y / 2.0), text, Color32::WHITE);
         }
         if seat == st.button {
-            let dp = p + (center - p) * 0.22 + vec2(w * 0.42, 0.0);
-            painter.circle_filled(dp, 11.0, Color32::from_rgb(245, 245, 240));
-            painter.text(dp, Align2::CENTER_CENTER, "D", FontId::proportional(12.0), Color32::BLACK);
+            painter.circle_filled(lay.dealer, 11.0, Color32::from_rgb(245, 245, 240));
+            painter.text(lay.dealer, Align2::CENTER_CENTER, "D", FontId::proportional(12.0), Color32::BLACK);
         }
     }
 }
 
-fn log_panel(ui: &mut egui::Ui, hand: &LiveHand) {
+fn log_panel(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
     ui.add_space(6.0);
-    ui.label(RichText::new(format!("Hand #{}", hand.id)).strong().color(theme::ACCENT));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("Hand #{}", hand.id)).strong().size(16.0).color(theme::ACCENT));
+        let n = hand.state.num_players();
+        ui.label(widgets::small_weak(if n == 2 { "Heads-up".to_string() } else { format!("{n}-handed") }));
+    });
+    ui.add_space(4.0);
+    let cmd = solver_box(ui, hand);
+    ui.add_space(6.0);
+    ui.label(RichText::new("Hand log").strong());
     ui.separator();
+    let prefix = format!("Hand #{}: ", hand.id);
     egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-        let mut street = None;
         for e in &hand.log {
-            if street != Some(e.street) && e.seat.is_some() {
-                street = Some(e.street);
+            match e.seat {
+                None if is_street_line(&e.text) => {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::CARD_BG)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            Job::new(15.0).rich(&e.text, theme::GOLD).show(ui);
+                        });
+                }
+                None => {
+                    let text = e.text.strip_prefix(&prefix).unwrap_or(&e.text);
+                    Job::new(13.0).rich(text, theme::WEAK).show(ui);
+                }
+                Some(s) => {
+                    let color = if s == hand.hero { theme::ACCENT } else { theme::TEXT };
+                    Job::new(14.0).rich(&e.text, color).show(ui);
+                }
             }
-            let color = match e.seat {
-                Some(s) if s == hand.hero => theme::ACCENT,
-                Some(_) => theme::TEXT,
-                None => theme::WARN,
-            };
-            ui.label(RichText::new(&e.text).color(color));
         }
     });
+    cmd
+}
+
+/// "Flop: Ah 3s 5d  (pot 5bb)" and the like.
+fn is_street_line(text: &str) -> bool {
+    ["Flop:", "Turn:", "River:"].iter().any(|s| text.starts_with(s))
 }
 
 fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
@@ -277,7 +476,11 @@ fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             ui.add_space(10.0);
-            let mut info = format!("To call {} · pot {}", bb(ctx.to_call), bb(ctx.pot));
+            let mut info = if ctx.to_call > 0 {
+                format!("To call {} · pot {}", bb(ctx.to_call), bb(ctx.pot))
+            } else {
+                format!("Pot {}", bb(ctx.pot))
+            };
             if hand.state.street == Street::Preflop {
                 info.push_str(" · A = largest raise");
             }
@@ -314,8 +517,6 @@ fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.label(widgets::weak(format!("{who} is thinking…")));
         }
     });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| solver_status(ui, hand));
     if let Some(a) = act {
         app.hero_act(a);
     }
@@ -339,47 +540,92 @@ pub fn elapsed(s: &trainer::ReviewStatus) -> String {
     }
 }
 
-fn solver_status(ui: &mut egui::Ui, hand: &LiveHand) {
-    let color = Color32::from_rgb(200, 150, 240);
-    match hand.review() {
-        None => {
-            ui.label(widgets::small_weak(if hand.is_finished() {
-                "No postflop decisions to review in this hand."
-            } else if hand.hero_folded() {
-                "You folded: nothing to review."
-            } else {
-                "The solver review starts when the flop is dealt."
-            }));
-        }
-        Some(r) => {
-            let (text, running) = r.with_status(|s| {
-                if s.finished && s.error.is_none() {
-                    return (
-                        if s.cancelled {
-                            "Solver: review cancelled.".to_string()
-                        } else {
-                            format!("Solver: review ready ({} decisions graded).", s.decisions.len())
-                        },
-                        false,
-                    );
-                }
-                if let Some(e) = &s.error {
-                    return (format!("Solver error: {e}"), false);
-                }
-                let mut text = format!("Solver: {}", s.stage);
-                if let Some(p) = s.progress {
-                    text.push_str(&format!(
-                        " — iteration {} · exploitability {:.2}% pot",
-                        p.iteration, p.exploitability_pct
-                    ));
-                }
-                text.push_str(&elapsed(s));
-                (text, true)
-            });
-            if running {
-                ui.spinner();
+/// The solver review of this hand: what it is doing, how far along it
+/// is, and a button to open it when ready. Returns 'r' when clicked.
+fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
+    let purple = Color32::from_rgb(200, 150, 240);
+    let mut cmd = None;
+    egui::Frame::new()
+        .fill(theme::CARD_BG)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Solver review").strong().color(purple));
+            let Some(r) = hand.review() else {
+                ui.label(widgets::small_weak(if hand.is_finished() {
+                    "No postflop decisions in this hand: nothing to review."
+                } else if hand.hero_folded() {
+                    "You folded before the flop: nothing to review."
+                } else {
+                    "Starts when the flop is dealt and grades your postflop decisions."
+                }));
+                return;
+            };
+            enum State {
+                Running { stage: String, frac: Option<f32>, detail: String },
+                Ready(usize),
+                Cancelled,
+                Failed(String),
             }
-            ui.label(RichText::new(text).color(color).small());
-        }
-    }
+            let state = r.with_status(|s| {
+                if let Some(e) = &s.error {
+                    State::Failed(e.clone())
+                } else if s.finished && s.cancelled {
+                    State::Cancelled
+                } else if s.finished {
+                    State::Ready(s.decisions.len())
+                } else {
+                    let mut parts = Vec::new();
+                    let frac = s.progress.map(|p| {
+                        parts.push(format!("iteration {}", p.iteration));
+                        parts.push(format!("exploitability {:.2}% pot", p.exploitability_pct));
+                        p.iteration as f32 / p.max_iterations.max(1) as f32
+                    });
+                    if let Some(t) = s.stage_since.filter(|_| s.stage.contains("solving")) {
+                        let secs = t.elapsed().as_secs();
+                        parts.push(format!("{}:{:02} elapsed", secs / 60, secs % 60));
+                    }
+                    let detail = parts.join(" · ");
+                    State::Running { stage: s.stage.clone(), frac, detail }
+                }
+            });
+            match state {
+                State::Running { stage, frac, detail } => {
+                    ui.horizontal_top(|ui| {
+                        ui.spinner();
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(stage).color(purple));
+                            if !detail.is_empty() {
+                                ui.label(widgets::small_weak(detail));
+                            }
+                        });
+                    });
+                    if let Some(f) = frac {
+                        ui.add(egui::ProgressBar::new(f.clamp(0.0, 1.0)).desired_height(6.0));
+                    }
+                    ui.label(widgets::small_weak("Keep playing: the review finishes in the background."));
+                }
+                State::Ready(n) => {
+                    ui.label(RichText::new(format!("✔ Ready: {n} decision(s) graded")).color(theme::GOOD));
+                    if hand.is_finished() {
+                        let b = egui::Button::new(RichText::new("Open review  [R]").color(Color32::BLACK))
+                            .fill(purple);
+                        if ui.add(b).clicked() {
+                            cmd = Some('r');
+                        }
+                    } else {
+                        ui.label(widgets::small_weak("Opens when the hand is over."));
+                    }
+                }
+                State::Cancelled => {
+                    ui.label(widgets::small_weak("Cancelled before it finished."));
+                }
+                State::Failed(e) => {
+                    ui.label(RichText::new(format!("Solver error: {e}")).color(theme::BAD));
+                }
+            }
+        });
+    cmd
 }

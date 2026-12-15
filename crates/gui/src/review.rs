@@ -5,13 +5,13 @@
 use crate::app::{App, Screen};
 use crate::strategy::{self, GridView, NodeData};
 use crate::{theme, widgets};
-use egui::{vec2, Color32, Key, RichText};
+use egui::{vec2, Color32, Key, RichText, Stroke};
 use holdem::combo::{combo_index, HandClass};
 use holdem::Street;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use trainer::nodes::{LineNode, StreetSolve};
-use trainer::{DecisionReview, LiveHand, ReviewStatus, Session, TrainerConfig, Variant};
+use trainer::{DecisionReview, LiveHand, ReviewStatus, Session, TrainerConfig, Variant, Verdict};
 
 /// Selection and view state of the review screen.
 #[derive(Default)]
@@ -96,6 +96,15 @@ fn short_who(hand: &LiveHand, seat: usize) -> String {
     }
 }
 
+/// "Your strategy" for the hero, "BTN's strategy" for anyone else.
+fn possessive(hand: &LiveHand, seat: usize, what: &str) -> String {
+    if seat == hand.hero {
+        format!("Your {what}")
+    } else {
+        format!("{}'s {what}", hand.state.position_name(seat))
+    }
+}
+
 fn actual_combo(hand: &LiveHand, seat: usize) -> usize {
     let h = hand.state.hole[seat];
     combo_index(h[0], h[1])
@@ -115,6 +124,127 @@ fn deviation(node: &LineNode, combo: usize) -> Option<f32> {
     let row = node.combo_row(combo)?;
     let t = node.taken?;
     (row.reach > 0.0).then_some(row.mix[t])
+}
+
+/// One of the hero's graded decisions, for the coach strip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoachItem {
+    /// (street index, node index) in the variant's streets.
+    pub sel: (usize, usize),
+    pub street: Street,
+    pub label: String,
+    pub verdict: Verdict,
+    /// EV given up (chips) and as a share of the pot (%).
+    pub loss: f32,
+    pub loss_pct: f32,
+}
+
+/// The hero's graded decisions on the line, worst first (largest share of
+/// the pot given up; line order on ties).
+pub fn coach_items(
+    hero: usize,
+    streets: &[&Arc<StreetSolve>],
+    decisions: &[DecisionReview],
+) -> Vec<CoachItem> {
+    let mut items: Vec<CoachItem> = Vec::new();
+    for (si, s) in streets.iter().enumerate() {
+        for (ni, node) in s.nodes.iter().enumerate().filter(|(_, n)| n.seat == hero) {
+            if let Some(d) = decision_for(decisions, s, node) {
+                items.push(CoachItem {
+                    sel: (si, ni),
+                    street: s.street,
+                    label: node
+                        .taken
+                        .map(|t| node.labels[t].clone())
+                        .unwrap_or_else(|| d.labels[d.chosen].clone()),
+                    verdict: d.verdict,
+                    loss: d.ev_loss.max(0.0),
+                    loss_pct: d.ev_loss_pct.max(0.0),
+                });
+            }
+        }
+    }
+    // Stable: ties keep line order.
+    items.sort_by(|a, b| b.loss_pct.total_cmp(&a.loss_pct));
+    items
+}
+
+/// The mistake to show after `cur` (worst first, wrapping around): the
+/// decisions graded Inaccuracy or worse.
+pub fn next_mistake(items: &[CoachItem], cur: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let bad: Vec<&CoachItem> = items.iter().filter(|i| i.verdict >= Verdict::Inaccuracy).collect();
+    let at = bad.iter().position(|i| Some(i.sel) == cur);
+    match at {
+        Some(k) => bad.get((k + 1) % bad.len()).map(|i| i.sel),
+        None => bad.first().map(|i| i.sel),
+    }
+}
+
+/// Above the review: the hero's decisions, worst first, one click away.
+fn coach_strip(ctx: &egui::Context, items: &[CoachItem], rs: &mut ReviewState, finished: bool) {
+    egui::TopBottomPanel::top("review-coach")
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Your decisions").strong().color(theme::ACCENT));
+                if items.is_empty() {
+                    ui.label(widgets::weak(if finished {
+                        "None graded on this line."
+                    } else {
+                        "Graded as the solver finishes each street…"
+                    }));
+                    return;
+                }
+                let lost: f32 = items.iter().map(|i| i.loss).sum();
+                let bad = items.iter().filter(|i| i.verdict >= Verdict::Inaccuracy).count();
+                let summary = if bad == 0 {
+                    format!("{} graded · all Best or Good", items.len())
+                } else {
+                    format!(
+                        "{} graded · {bad} to look at · {} given up in all",
+                        items.len(),
+                        widgets::bb(lost.round() as i64)
+                    )
+                };
+                ui.label(widgets::weak(summary));
+                ui.add_space(8.0);
+                for it in items {
+                    let selected = rs.sel == Some(it.sel);
+                    let job = widgets::Job::new(14.0)
+                        .text(format!("{} ", it.verdict.symbol()), theme::verdict_color(it.verdict))
+                        .text(format!("{} {}", it.street.name(), it.label), theme::TEXT)
+                        .text(
+                            if it.loss > 0.5 {
+                                format!("  −{}", widgets::bb(it.loss.round() as i64))
+                            } else {
+                                String::new()
+                            },
+                            theme::WEAK,
+                        );
+                    let r = ui.add(egui::Button::selectable(selected, job.build())).on_hover_text(format!(
+                        "{}: gave up {:.1}% of the pot",
+                        it.verdict.label(),
+                        it.loss_pct
+                    ));
+                    if r.clicked() {
+                        rs.select(it.sel.0, it.sel.1);
+                    }
+                }
+                if bad > 0 {
+                    ui.add_space(8.0);
+                    if ui.button("Next mistake  [M]").clicked() {
+                        if let Some(sel) = next_mistake(items, rs.sel) {
+                            rs.select(sel.0, sel.1);
+                        }
+                    }
+                }
+            });
+        });
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -371,6 +501,13 @@ fn line_view(
             }
         }
     }
+    let items = coach_items(hand.hero, &streets, &status.decisions);
+    if ctx.input(|i| i.key_pressed(Key::M)) && !ctx.wants_keyboard_input() {
+        if let Some(sel) = next_mistake(&items, rs.sel) {
+            rs.select(sel.0, sel.1);
+        }
+    }
+    coach_strip(ctx, &items, rs, status.finished);
     let Some((si, ni)) = rs.sel.filter(|&s| valid(s)) else { return };
     let street = streets[si];
     let node = &street.nodes[ni];
@@ -452,9 +589,9 @@ fn line_view(
         let (cells, title) = match rs.view {
             GridView::Strategy => (
                 strategy::strategy_cells(&data, &classes),
-                format!("{}'s strategy · colored height = share of the hand's combos in range", short_who(hand, node.seat)),
+                format!("{} · colored height = share of the hand's combos in range", possessive(hand, node.seat, "strategy")),
             ),
-            GridView::Ev => (strategy::ev_cells(&data, &classes), "EV of each hand playing the solver's mix (bb)".to_string()),
+            GridView::Ev => (strategy::ev_cells(&classes), format!("{} (bb)", possessive(hand, node.seat, "EV per hand"))),
             GridView::Range(p) => {
                 let w = node.ranges.get(p).map(|r| r.to_dense()).unwrap_or_else(|| vec![0.0; 1326]);
                 let total: f32 = node.ranges.get(p).map(|r| r.total()).unwrap_or(0.0);
@@ -482,6 +619,7 @@ fn line_view(
         }
         let avail = ui.available_height() - 110.0;
         let out = widgets::hand_grid(ui, &cells, Some(class), &marks, avail.clamp(260.0, 640.0));
+        let width = out.response.rect.width();
         if let Some(g) = out.hovered {
             out.response.on_hover_ui_at_pointer(|ui| {
                 strategy::class_tooltip(ui, &data, g, classes[g].as_ref());
@@ -492,11 +630,13 @@ fn line_view(
             rs.combo = None;
         }
         ui.add_space(4.0);
-        if !matches!(rs.view, GridView::Range(_)) {
-            strategy::range_summary(ui, &data);
+        match rs.view {
+            GridView::Strategy => strategy::range_summary(ui, &data, width),
+            GridView::Ev => strategy::ev_legend(ui, &classes, width),
+            GridView::Range(_) => {}
         }
         ui.label(widgets::small_weak(
-            "Outlined: the actual hand (gold: yours). ⬆/⬇ steps through the decisions; V switches solves.",
+            "Outlined: the actual hand (gold: yours). ⬆/⬇ steps through the decisions, M jumps to the next mistake, V switches solves.",
         ));
     });
 }
@@ -609,11 +749,13 @@ fn preflop_line(hand: &LiveHand) -> String {
         .filter(|r| r.street == Street::Preflop)
         .map(|r| {
             let name = short_who(hand, r.player);
+            // "You call", "BTN calls".
+            let s = if r.player == hand.hero { "" } else { "s" };
             let verb = match r.action {
-                holdem::Action::Fold => "folds".to_string(),
-                holdem::Action::Check => "checks".to_string(),
-                holdem::Action::Call => format!("calls {}", widgets::bb(r.put_in)),
-                holdem::Action::Raise(to) => format!("raises to {}", widgets::bb(to)),
+                holdem::Action::Fold => format!("fold{s}"),
+                holdem::Action::Check => format!("check{s}"),
+                holdem::Action::Call => format!("call{s} {}", widgets::bb(r.put_in)),
+                holdem::Action::Raise(to) => format!("raise{s} to {}", widgets::bb(to)),
             };
             format!("{name} {verb}")
         })
@@ -683,7 +825,7 @@ fn hero_box(
                 ui.label(RichText::new("Solver, your exact combo:").color(theme::ACCENT));
                 let mut marks = Vec::new();
                 if let Some(t) = node.taken {
-                    marks.push((t, "← you"));
+                    marks.push((t, "⬅ you"));
                 }
                 strategy::action_table(ui, "hero-combo", data, &r.mix, &r.ev, &marks);
             }
@@ -766,7 +908,7 @@ fn villain_box(ui: &mut egui::Ui, hand: &LiveHand, node: &LineNode, data: &NodeD
                     (format!("In line with the solver ({:.0}% with this hand).", 100.0 * f), theme::GOOD)
                 };
                 ui.label(RichText::new(text).color(color));
-                let marks = [(t, "← taken")];
+                let marks = [(t, "⬅ taken")];
                 strategy::action_table(ui, "villain-combo", data, &r.mix, &r.ev, &marks);
             }
             _ => {

@@ -7,7 +7,7 @@
 
 pub mod app;
 pub mod charts_cmd;
-mod history;
+pub mod history;
 pub mod review;
 mod score;
 pub mod selfplay;

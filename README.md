@@ -103,8 +103,8 @@ for this list).
 |---|---|
 | Setup | **Enter** play / open study · **O** sessions · **G** frequency score · **W** save settings |
 | Table | **F** fold · **C**/**X**/**K** check/call · **1–9** bet/raise sizes · **A** largest raise · **N**/Enter next hand · **R** solver review · **H** history · **G** frequency score · **S**/Esc settings |
-| Review | ⬆/⬇ (or **K**/**J**) previous/next decision on the line · **V** switch GTO / villain's-actual-range solve · **N** next hand · Esc back |
-| History | ⬆/⬇ select · Enter open the review · Esc back |
+| Review | ⬆/⬇ (or **K**/**J**) previous/next decision on the line · **M** next mistake · **V** switch GTO / villain's-actual-range solve · **N** next hand · Esc back |
+| History | ⬆/⬇ select · Enter open the review · Esc back (click a row to open it) |
 | Study | **F**/**C**/**1–9**/**A** take an action · arrows pick a hand · **Tab** strategy / EV / each player's range · **Backspace**/**B** back · **Home** start of the line · **N** new random board · **E** type a spot · **P** back to preflop · Esc setup |
 
 After you fold, the rest of the hand plays out instantly. Closing the window
@@ -155,7 +155,7 @@ It covers your decisions in heads-up pots, from the GTO-range solve.
   * The **score** is 100 × (1 − deviation beyond luck). It is shown with the
     ± that luck alone could move it. Spots with p < 0.05 are listed as
     leaks, biggest first, with the category furthest off (e.g. "Flop IP no
-    bet: Bet 75% 12% vs solver 40% ▼").
+    bet: Bet 75% 12% vs solver 40% ⬇").
 * **Aggression and mixing.** Order each spot's actions from passive to
   aggressive. Place your choice at the midpoint of its interval on the
   solver's cumulative mix: u = F(a−) + p(a)/2.
@@ -171,6 +171,12 @@ It covers your decisions in heads-up pots, from the GTO-range solve.
   equal weights.
 
 The EV grades stay alongside, for actions the solver doesn't take at all.
+
+The **Score** screen (**G**) shows the session's grade counts first, then the
+frequency score in plain words once 20 heads-up decisions are scored
+(before that it says how many it has); the statistics behind it (deviation,
+luck, p-values and every spot) are under *Details*. The top bar shows the
+accuracy after 5 graded decisions and the score after 20.
 
 **Random number.** At each of your decisions the table shows *RNG nn* (0–99,
 independent of the deal). Use it to play mixes: with a 30% bet, bet on 0–29.
@@ -240,6 +246,10 @@ Open it with **R** (or *Solver review*) after a hand, or from the history.
 Everything on the screen comes from the solver's per-combo strategy at the
 selected decision, so the numbers in different places always agree.
 
+* **Your decisions (top strip):** each of your graded decisions, worst
+  first (by the share of the pot given up), with what it cost; click one to
+  jump to it. **M** (or *Next mistake*) steps through those graded
+  Inaccuracy or worse.
 * **The line (left):** every decision on the hand's line in a solved pot,
   yours and your opponents', street by street. Yours carry their grade; an
   opponent's is flagged when the solver almost never plays their actual hand
@@ -253,6 +263,8 @@ selected decision, so the numbers in different places always agree.
   mix, which is exactly the average of the cells weighted the same way.
   Outlines mark the actual hand (gold: yours). Hover for numbers. Tabs switch
   to the **EV** of each hand or to **each player's range** at that point.
+  EV cells are colored against the range's average EV (green better, red
+  worse), so differences show even when every hand is ahead.
 * **Your decision / their decision (right):** your exact combo's mix and EV
   per action, what you chose and what it cost, and which action the random
   number would have picked; for an opponent, the range's mix and how often
@@ -288,7 +300,7 @@ self-contained write-up to paste into a chat with a person or an AI:
 Each grade is the EV you lost compared with the best action for your exact
 hand, as a percentage of the pot at the decision:
 
-| ✓ Best | ✓ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
+| ✔ Best | ✔ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
 |---|---|---|---|---|
 | ≤ 1% | ≤ 3% | ≤ 6% | ≤ 12% | > 12% |
 
@@ -610,8 +622,16 @@ the turn and flop benchmarks.
     valid JSON, one history line per action, amounts in bb and the result
     match the hand, and results add up to the session's;
   * GUI helpers: bet-size text round-trips, action keys are unique, raise
-    colors keep their order, grid clicks land on the cell drawn there,
-    random cards avoid dead ones, and the range editor's text parses back.
+    colors keep their order, grid clicks land on the cell drawn there (at
+    any aspect ratio), the grid fits its space, random cards avoid dead
+    ones, and the range editor's text parses back;
+  * GUI layout and text: at any window size from the minimum up and 2–9
+    players, the table's seats, hole cards, bets and dealer button never
+    overlap each other or the board, and each bet sits on the felt nearest
+    its own seat; card names in the hand log become colored cards and
+    nothing else changes; EV colors follow EV (above the range's average is
+    green, below is red); *Next mistake* visits each mistake once, worst
+    first; every glyph in the GUI's labels exists in its fonts.
 * **Scoring and sessions:**
   * a perfect mixer scores ~100 with no leaks;
   * always-the-main-option, over-bluffing and balanced-but-pure play are
@@ -638,7 +658,11 @@ the turn and flop benchmarks.
   save exports, explore a spot in study mode, deal flops and turns, type a
   spot, and continue, start and delete saved sessions. The review stays on
   the hand it was opened on after the next hand is dealt, and settings and
-  sessions can't change mid-hand.
+  sessions can't change mid-hand. The review's decision strip lists every
+  graded decision once, worst first, and **M** and its entries jump to the
+  right decision; the history's filters (mistakes only, by position) list
+  the right hands and a row click opens its review; the score screen shows
+  the session's grade counts and says when there isn't enough data yet.
 * **Screenshots:** `cargo run --release -p poker-trainer --example
   screenshots -- OUT_DIR [players] [seed]` plays a scripted hand and saves a
   PNG of each screen (on a headless Linux box, run it under `xvfb-run`).

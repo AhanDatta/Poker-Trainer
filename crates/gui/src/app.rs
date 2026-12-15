@@ -66,6 +66,7 @@ pub struct App {
     pub review: ReviewState,
     pub study: Option<StudyState>,
     pub history_selected: Option<usize>,
+    pub history_filter: crate::history::HistoryFilter,
     /// Where exported hands are written.
     pub export_dir: PathBuf,
     styled: bool,
@@ -100,6 +101,7 @@ impl App {
             review: ReviewState::default(),
             study: None,
             history_selected: None,
+            history_filter: Default::default(),
             export_dir,
             styled: false,
             keys: Vec::new(),
@@ -259,6 +261,7 @@ impl App {
         self.showing_last = false;
         self.review = ReviewState::default();
         self.history_selected = None;
+        self.history_filter = Default::default();
         self.screen = Screen::Setup;
     }
 
@@ -503,16 +506,25 @@ impl App {
             ui.label(RichText::new(format!("{} review(s) solving", st.reviews_pending)).color(theme::WARN));
             ui.spinner();
         }
-        if let Some(r) = self.session.report() {
-            ui.label(format!("Freq score {:.0}", r.calibration.score()));
+        // Percentages of a handful of decisions say little: show them once
+        // there are a few, the frequency score once it means something.
+        if let Some(r) = self.session.report().filter(|r| r.decisions >= crate::score::MIN_SCORE_DECISIONS) {
+            ui.label(format!("Freq score {:.0}", r.calibration.score()))
+                .on_hover_text("How closely your action frequencies match the solver's (Score tab).");
         }
-        if st.decisions > 0 {
+        if st.decisions >= crate::score::MIN_TOPBAR_DECISIONS {
             ui.label(widgets::weak(format!(
-                "Graded {} · accuracy {:.0}% · avg loss {:.1}% pot",
+                "Graded {} · {:.0}% good · avg loss {:.1}% pot",
                 st.decisions,
                 100.0 * st.accuracy(),
                 st.avg_loss_pct()
-            )));
+            )))
+            .on_hover_text(
+                "Good = graded Best or Good. Loss = EV given up versus the best action, in % of the pot.",
+            );
+        } else if st.decisions > 0 {
+            ui.label(widgets::weak(format!("Graded {}", st.decisions)))
+                .on_hover_text("Accuracy shows after a few more graded decisions.");
         }
         ui.label(
             RichText::new(widgets::signed_bb(st.net_chips)).color(theme::net_color(st.net_chips)).strong(),
@@ -595,7 +607,7 @@ fn show_help(app: &mut App, ctx: &egui::Context) {
                 ui,
                 "Review",
                 &[
-                    "⬆/⬇ previous/next decision on the line (yours and your opponents') · V switch GTO / villain's-actual-range solves",
+                    "⬆/⬇ previous/next decision on the line (yours and your opponents') · M next mistake · V switch GTO / villain's-actual-range solves",
                     "Click a hand in the grid to see each of its combos: their mix and the EV of every action.",
                     "The grid, the whole-range bar and the combo table all come from the same solver numbers: a cell's colored height is the share of its combos still in the range, so the picture adds up to the range totals.",
                     "Export copies or saves the hand history with the setup and the solver's view of every decision, to share with a coach or an AI.",
@@ -606,7 +618,7 @@ fn show_help(app: &mut App, ctx: &egui::Context) {
                 ui,
                 "Grades (EV lost vs. the best action, as % of the pot)",
                 &[
-                    "✓ Best ≤1% · ✓ Good ≤3% · ?! Inaccuracy ≤6% · ? Mistake ≤12% · ?? Blunder >12%",
+                    "✔ Best ≤1% · ✔ Good ≤3% · ?! Inaccuracy ≤6% · ? Mistake ≤12% · ?? Blunder >12%",
                     "The frequency score (G) checks how often you take each option against the solver's mixes.",
                     "EV is measured from the decision onwards: folding is worth 0.",
                 ],

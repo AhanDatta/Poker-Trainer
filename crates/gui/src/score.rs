@@ -6,6 +6,12 @@ use egui::{Color32, Key, RichText};
 use trainer::config::GameType;
 use trainer::save;
 use trainer::scoring::{CategoryCell, FrequencyReport, Measure, SpotRow};
+use trainer::{Stats, Verdict};
+
+/// Graded decisions before the frequency score is shown as a number.
+pub const MIN_SCORE_DECISIONS: usize = 20;
+/// Graded decisions before the top bar shows percentages.
+pub const MIN_TOPBAR_DECISIONS: usize = 5;
 
 fn z_text(z: f64) -> String {
     if z.is_infinite() {
@@ -82,133 +88,214 @@ fn leak_row(ui: &mut egui::Ui, row: &SpotRow) {
     });
 }
 
-fn report(ui: &mut egui::Ui, r: &FrequencyReport, pot_weighted: bool) {
-    let c = &r.calibration;
-    widgets::section(ui, "", |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Frequency score").size(18.0).color(theme::ACCENT).strong());
-            ui.label(RichText::new(format!("{:.0}", c.score())).size(26.0).strong());
-            ui.label(format!("± {:.0}", c.uncertainty()));
+/// The score in words.
+pub fn score_words(score: f64) -> &'static str {
+    if score >= 90.0 {
+        "your frequencies match the solver's"
+    } else if score >= 75.0 {
+        "close to the solver's frequencies, with some leaks"
+    } else if score >= 50.0 {
+        "noticeable leaks in how often you take each option"
+    } else {
+        "far from the solver's frequencies"
+    }
+}
+
+const VERDICTS: [Verdict; 5] =
+    [Verdict::Best, Verdict::Good, Verdict::Inaccuracy, Verdict::Mistake, Verdict::Blunder];
+
+/// Grade counts: a bar and a legend.
+fn grades(ui: &mut egui::Ui, st: &Stats) {
+    widgets::section(ui, "Your grades", |ui| {
+        ui.set_width(ui.available_width());
+        if st.decisions == 0 {
+            ui.label("No graded decisions yet.");
+            ui.label(widgets::weak(
+                "Every postflop decision of a hand that reaches the flop is graded by EV once its review finishes: Best (gave up ≤1% of the pot), Good (≤3%), Inaccuracy (≤6%), Mistake (≤12%), Blunder (more).",
+            ));
+            return;
+        }
+        let count = |v: Verdict| st.verdicts.get(&v).copied().unwrap_or(0);
+        let segs: Vec<(f32, Color32)> = VERDICTS
+            .iter()
+            .map(|&v| (count(v) as f32, theme::verdict_color(v)))
+            .filter(|s| s.0 > 0.0)
+            .collect();
+        let w = ui.available_width().min(620.0);
+        widgets::mix_bar(ui, &segs, egui::vec2(w, 16.0));
+        ui.horizontal_wrapped(|ui| {
+            for v in VERDICTS {
+                ui.label(
+                    RichText::new(format!("{} {} {}", v.symbol(), v.label(), count(v)))
+                        .color(theme::verdict_color(v)),
+                );
+                ui.add_space(6.0);
+            }
         });
-        ui.label(widgets::weak(
-            "100 = your frequencies differ from the solver's no more than luck explains.",
-        ));
         ui.label(format!(
-            "Your choices deviate {:.1}% from the solver's mixes for your hands; a player sampling from those mixes would show {:.1}% on these decisions by luck alone (95% of the time under {:.1}%).",
-            100.0 * c.deviation,
-            100.0 * c.noise,
-            100.0 * c.noise_hi
+            "{} in {} hand{} · {:.0}% Best or Good · on average you gave up {:.1}% of the pot per decision.",
+            decisions(st.decisions),
+            st.hands,
+            if st.hands == 1 { "" } else { "s" },
+            100.0 * st.accuracy(),
+            st.avg_loss_pct()
         ));
-        if c.p_value < 0.05 {
+        if st.decisions < MIN_SCORE_DECISIONS {
+            ui.label(widgets::weak(
+                "A handful of decisions says little: the picture firms up after a few dozen.",
+            ));
+        }
+        if st.reviews_pending > 0 {
             ui.label(
                 RichText::new(format!(
-                    "p {}: more than luck explains — see the leaks below.",
-                    p_text(c.p_value)
+                    "{} review(s) still solving: their grades come in when done.",
+                    st.reviews_pending
                 ))
                 .color(theme::WARN),
             );
-        } else {
-            ui.label(
-                RichText::new(format!(
-                    "p {}: consistent with the solver's frequencies so far.",
-                    p_text(c.p_value)
-                ))
-                .color(theme::GOOD),
-            );
         }
+    });
+}
+
+fn report(ui: &mut egui::Ui, r: &FrequencyReport, pot_weighted: bool) {
+    let c = &r.calibration;
+    widgets::section(ui, "", |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Frequency score").size(18.0).color(theme::ACCENT).strong());
+            ui.label(RichText::new(format!("{:.0}", c.score())).size(26.0).strong());
+            ui.label(widgets::weak(format!("/ 100 · ± {:.0} from luck", c.uncertainty())));
+        });
+        ui.label(RichText::new(format!("{}.", widgets::capitalize(score_words(c.score())))).strong());
+        if c.p_value < 0.05 {
+            ui.label(RichText::new("More than luck explains: see the leaks below.").color(theme::WARN));
+        } else {
+            ui.label(RichText::new("Consistent with the solver's frequencies so far.").color(theme::GOOD));
+        }
+        ui.label(widgets::weak(format!(
+            "From {} heads-up decisions{}: 100 means your choices differ from the solver's mixes no more than luck explains.",
+            r.decisions,
+            if pot_weighted { ", weighted by pot size" } else { "" }
+        )));
     });
     ui.add_space(8.0);
     widgets::section(ui, "Tendencies", |ui| {
+        ui.set_width(ui.available_width());
         egui::Grid::new("tendencies").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
             ui.label(RichText::new("Aggression").color(theme::ACCENT));
-            ui.label(
-                RichText::new(format!("{:+.3}  ({})", r.aggression.value, z_text(r.aggression.z))).strong(),
-            );
             ui.label(aggression_words(&r.aggression));
+            ui.label(widgets::small_weak(format!("{:+.3}, {}", r.aggression.value, z_text(r.aggression.z))));
             ui.end_row();
             ui.label(RichText::new("Mixing").color(theme::ACCENT));
-            ui.label(RichText::new(format!("{:.2}  ({})", r.mixing.value, z_text(r.mixing.z))).strong());
             ui.label(mixing_words(&r.mixing));
+            ui.label(widgets::small_weak(format!("{:.2}, {}", r.mixing.value, z_text(r.mixing.z))));
             ui.end_row();
         });
-        ui.label(widgets::weak(format!(
-            "{} heads-up decisions{} · EV grades still flag actions the solver doesn't take at all.",
-            r.decisions,
-            if pot_weighted { ", weighted by pot size" } else { ", weighted equally" }
-        )));
     });
     ui.add_space(8.0);
     let leaks = r.leaks();
     widgets::section(ui, if leaks.is_empty() { "No significant leaks yet" } else { "Biggest leaks" }, |ui| {
+        ui.set_width(ui.available_width());
+        if leaks.is_empty() {
+            ui.label(widgets::weak("No spot differs from the solver by more than luck explains."));
+        }
         for row in leaks.iter().take(5) {
             leak_row(ui, row);
         }
     });
     ui.add_space(8.0);
-    widgets::section(ui, "By spot", |ui| {
-        ui.horizontal(|ui| {
-            ui.label(widgets::weak("you % / solver %"));
-            ui.label(RichText::new("⬆ too often").color(Color32::from_rgb(244, 120, 110)));
-            ui.label(RichText::new("⬇ too rarely").color(Color32::from_rgb(110, 170, 250)));
-            ui.label(widgets::weak("(|z| ≥ 2)"));
-        });
-        ui.separator();
-        for row in &r.rows {
-            let flag = row.p_value < 0.05;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(row.spot.label())
-                        .color(if flag { theme::WARN } else { theme::ACCENT })
-                        .strong(),
-                );
-                ui.label(widgets::weak(format!(
-                    "{} · deviation {:.0}% (luck {:.0}%) · p {}{}",
-                    decisions(row.decisions),
-                    100.0 * row.deviation,
-                    100.0 * row.noise,
-                    p_text(row.p_value),
-                    if flag { "  !" } else { "" }
-                )));
+    egui::CollapsingHeader::new(RichText::new("Details: every spot and the statistics").color(theme::ACCENT))
+        .id_salt("score-details")
+        .show(ui, |ui| {
+            ui.label(widgets::weak(format!(
+                "Your choices deviate {:.1}% from the solver's mixes for your hands; a player sampling from those mixes would show {:.1}% on these decisions by luck alone (95% of the time under {:.1}%). p {}.",
+                100.0 * c.deviation,
+                100.0 * c.noise,
+                100.0 * c.noise_hi,
+                p_text(c.p_value)
+            )));
+            ui.horizontal(|ui| {
+                ui.label(widgets::weak("you % / solver %"));
+                ui.label(RichText::new("⬆ too often").color(Color32::from_rgb(244, 120, 110)));
+                ui.label(RichText::new("⬇ too rarely").color(Color32::from_rgb(110, 170, 250)));
+                ui.label(widgets::weak("(|z| ≥ 2)"));
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(14.0);
-                for c in &row.cells {
-                    let (color, arrow) = cell_style(c);
+            ui.separator();
+            for row in &r.rows {
+                let flag = row.p_value < 0.05;
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{} {}/{}{arrow}",
-                            row.spot.category_label(&c.category),
-                            pct(c.observed),
-                            pct(c.expected)
-                        ))
-                        .color(color),
+                        RichText::new(row.spot.label()).color(if flag { theme::WARN } else { theme::ACCENT }).strong(),
                     );
-                    ui.add_space(8.0);
-                }
-            });
-            ui.add_space(4.0);
-        }
+                    ui.label(widgets::weak(format!(
+                        "{} · deviation {:.0}% (luck {:.0}%) · p {}{}",
+                        decisions(row.decisions),
+                        100.0 * row.deviation,
+                        100.0 * row.noise,
+                        p_text(row.p_value),
+                        if flag { "  !" } else { "" }
+                    )));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(14.0);
+                    for c in &row.cells {
+                        let (color, arrow) = cell_style(c);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}/{}{arrow}",
+                                row.spot.category_label(&c.category),
+                                pct(c.observed),
+                                pct(c.expected)
+                            ))
+                            .color(color),
+                        );
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+}
+
+/// Before the frequency score means anything.
+fn not_enough(ui: &mut egui::Ui, scored: usize) {
+    widgets::section(ui, "Frequency score: not enough data yet", |ui| {
+        ui.set_width(ui.available_width());
+        let w = ui.available_width().min(620.0);
+        ui.add(
+            egui::ProgressBar::new(scored as f32 / MIN_SCORE_DECISIONS as f32)
+                .desired_width(w)
+                .text(format!("{scored} of {MIN_SCORE_DECISIONS} heads-up decisions scored")),
+        );
+        ui.label("The score compares how often you take each option (fold, check, call, each bet size, all-in) with the solver's mixes for the hands you held, spot by spot, and tells leaks from luck. It needs a few dozen decisions to say anything.");
+        ui.label(widgets::weak(
+            "Tip: the RNG number at each decision helps you play mixes (e.g. bet 30%: bet on 0-29).",
+        ));
     });
 }
 
 pub fn show_score(app: &mut App, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.heading("How you mix");
-            ui.add_space(6.0);
-            match app.session.report() {
-                Some(r) => report(ui, r, app.session.config.scoring.pot_weighted),
-                None => {
-                    widgets::section(ui, "No scored decisions yet", |ui| {
-                        ui.label("Your heads-up postflop decisions are scored once their reviews finish: the score compares how often you take each option (fold, check, call, each bet size, all-in) with the solver's mixes for the hands you held, spot by spot, and tells leaks from luck.");
-                        ui.label(widgets::weak("Tip: the RNG number at each decision helps you play mixes (e.g. bet 30%: bet on 0-29)."));
-                    });
-                }
-            }
+            let w = ui.available_width().min(900.0);
+            ui.allocate_ui(egui::vec2(w, 0.0), |ui| score_body(app, ui));
         });
     });
     if app.pressed(Key::Escape) {
         app.screen = if app.prev_screen == Screen::Score { Screen::Setup } else { app.prev_screen };
+    }
+}
+
+fn score_body(app: &App, ui: &mut egui::Ui) {
+    ui.heading("How you're doing");
+    ui.add_space(6.0);
+    grades(ui, &app.session.stats());
+    ui.add_space(8.0);
+    match app.session.report() {
+        Some(r) if r.decisions >= MIN_SCORE_DECISIONS => {
+            report(ui, r, app.session.config.scoring.pot_weighted)
+        }
+        r => not_enough(ui, r.map_or(0, |r| r.decisions)),
     }
 }
 
