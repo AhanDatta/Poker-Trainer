@@ -46,9 +46,24 @@ fn play(session: &mut Session) -> LiveHand {
     }
     if let Some(r) = hand.review() {
         let t = Instant::now();
-        while !r.is_finished() {
+        loop {
+            // While the review runs, every published decision already has
+            // its street's line data (they're published together).
+            let (done, orphan) = r.with_status(|st| {
+                let orphan = st.decisions.iter().find(|d| {
+                    !st.streets.iter().any(|s| {
+                        s.variant == d.variant
+                            && s.nodes.iter().any(|n| n.history_index == d.spot.history_index)
+                    })
+                });
+                (st.finished, orphan.map(|d| (d.variant, d.spot.history_index)))
+            });
+            assert_eq!(orphan, None, "a decision without its line node");
+            if done {
+                break;
+            }
             assert!(t.elapsed() < Duration::from_secs(300), "review timed out");
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     hand
@@ -62,6 +77,15 @@ fn check_line(hand: &LiveHand) -> usize {
     let mut nodes = 0;
     for s in &streets {
         assert_eq!(s.ranges.len(), s.seats.len());
+        // Ranges only narrow along the street: each player's share of the
+        // street-start range never grows (also after a re-solve, which
+        // widens the ranges it solves with).
+        for w in s.nodes.windows(2) {
+            for p in 0..s.seats.len() {
+                let (a, b) = (w[0].reach_fraction[p], w[1].reach_fraction[p]);
+                assert!(b <= a + 1e-6 && a <= 1.0 + 1e-6, "player {p}: share {a} then {b}");
+            }
+        }
         assert_eq!(s.board.len(), s.street.board_len());
         for node in &s.nodes {
             nodes += 1;
@@ -184,4 +208,29 @@ fn three_way_line_data() {
         session.finish_hand(hand);
     }
     panic!("no 3-way pot in 60 hands");
+}
+
+/// After a re-solve from a rarely reached point (frequent here: a high
+/// threshold), later nodes on the street still report true shares of the
+/// street-start range, not shares of the re-solve's widened ranges.
+#[test]
+fn re_solved_lines_keep_true_range_shares() {
+    let mut cfg = quick_config(5, 2);
+    cfg.solver.off_equilibrium_threshold = 0.6;
+    let mut session = Session::new(cfg).unwrap();
+    for _ in 0..60 {
+        let hand = play(&mut session);
+        if hand.review().is_some() {
+            check_line(&hand);
+            let streets = hand.streets().unwrap();
+            let later = streets
+                .iter()
+                .any(|s| s.nodes.iter().position(|n| n.resolved).is_some_and(|i| i + 1 < s.nodes.len()));
+            if later {
+                return;
+            }
+        }
+        session.finish_hand(hand);
+    }
+    panic!("no re-solve followed by another decision in 60 hands");
 }

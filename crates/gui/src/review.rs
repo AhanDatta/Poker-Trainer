@@ -57,15 +57,21 @@ enum Cmd {
     Back,
 }
 
-fn hand_of<'a>(
+/// The hand the review was opened on: a history entry, or (`target` =
+/// `None`) the hand that was on the table then, found by its id, so the
+/// screen never switches to a hand dealt since (which may still be in play).
+pub(crate) fn hand_of<'a>(
     hand: &'a Option<LiveHand>,
-    showing_last: bool,
     session: &'a Session,
     target: Option<usize>,
+    hand_id: Option<u64>,
 ) -> Option<&'a LiveHand> {
     match target {
-        None => hand.as_ref().or(if showing_last { session.history.last() } else { None }),
         Some(i) => session.history.get(i),
+        None => {
+            let id = hand_id?;
+            hand.as_ref().filter(|h| h.id == id).or_else(|| session.history.iter().rev().find(|h| h.id == id))
+        }
     }
 }
 
@@ -114,7 +120,7 @@ fn deviation(node: &LineNode, combo: usize) -> Option<f32> {
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut cmds = Vec::new();
     {
-        let Some(hand) = hand_of(&app.hand, app.showing_last, &app.session, app.review.target) else {
+        let Some(hand) = hand_of(&app.hand, &app.session, app.review.target, app.review.hand_id) else {
             app.screen = Screen::Table;
             return;
         };
@@ -319,7 +325,9 @@ fn line_view(
     cfg: &TrainerConfig,
     cmds: &mut Vec<Cmd>,
 ) {
-    let variant = rs.variant.filter(|v| all.iter().any(|s| s.variant == *v)).unwrap_or(all[0].variant);
+    // The same default as the header's buttons: the first variant in order.
+    let first = all.iter().map(|s| s.variant).min_by_key(|v| *v as u8).unwrap_or(all[0].variant);
+    let variant = rs.variant.filter(|v| all.iter().any(|s| s.variant == *v)).unwrap_or(first);
     let streets: Vec<&Arc<StreetSolve>> = all.iter().filter(|s| s.variant == variant).collect();
     // Default selection: the first hero decision.
     let valid = |sel: (usize, usize)| streets.get(sel.0).is_some_and(|s| sel.1 < s.nodes.len());
@@ -827,9 +835,11 @@ fn legacy_view(ctx: &egui::Context, hand: &LiveHand, status: &ReviewStatus, rs: 
             }
         }
         ui.add_space(8.0);
-        ui.label(widgets::small_weak(
-            "This hand was saved by an older version: only your graded decisions were kept (no per-combo data or opponents' decisions).",
-        ));
+        ui.label(widgets::small_weak(if hand.has_line_data() {
+            "This hand's per-combo solver data couldn't be read, so only your graded decisions are shown."
+        } else {
+            "This hand was saved by an older version: only your graded decisions were kept (no per-combo data or opponents' decisions)."
+        }));
     });
     let d = decisions[sel];
     egui::CentralPanel::default().show(ctx, |ui| {
@@ -899,7 +909,7 @@ fn legacy_view(ctx: &egui::Context, hand: &LiveHand, status: &ReviewStatus, rs: 
 
 /// Opens the street's solve in study mode at the selected decision.
 fn explore(app: &mut App, street: &StreetSolve, node: usize) {
-    let Some(hand) = hand_of(&app.hand, app.showing_last, &app.session, app.review.target) else { return };
+    let Some(hand) = hand_of(&app.hand, &app.session, app.review.target, app.review.hand_id) else { return };
     let mut settings = (*app.study_settings()).clone();
     settings.menu = hand.menu().clone();
     let settings = Arc::new(settings);
@@ -929,7 +939,7 @@ fn explore(app: &mut App, street: &StreetSolve, node: usize) {
 }
 
 fn save_export(app: &mut App, ext: &str) {
-    let Some(hand) = hand_of(&app.hand, app.showing_last, &app.session, app.review.target) else { return };
+    let Some(hand) = hand_of(&app.hand, &app.session, app.review.target, app.review.hand_id) else { return };
     match write_export(hand, &app.session.config, &app.export_dir, ext) {
         Ok(path) => app.flash(format!("Saved {}", path.display())),
         Err(e) => app.flash(format!("Couldn't save the export: {e}")),

@@ -97,7 +97,7 @@ The user asked:
   in the rest of the codebase."
 - "Go back and check for issues in the code and test more extensively."
 
-Item 1 is done; 2 and 3 are not. Here's where each stands.
+Items 1 and 2 are done; 3 is done except for some extra GUI tests. Here's where each stands.
 
 ### 1. GPU integration (done)
 
@@ -124,76 +124,68 @@ host compiler):
 - 3-way solves have no GPU path at this base (`b30e64a`). The setup text
   says "Heads-up solves", which matches.
 
-### 2. Property-based tests (proptest, like the rest of the codebase)
-The codebase already has `holdem/tests/properties.rs`,
-`trainer/tests/properties.rs` and solver proptests (see the README's
-"Testing" section for their style). Proptest is a workspace dependency.
-`trainer` has it as a dev-dependency; **`crates/gui` doesn't yet**. The new
-code has only example-based tests. Properties worth adding:
-- **`nodes.rs`**, on random `NodeInfo`s (random combos without board
-  conflicts, reach ≥ 0, strategies that sum to 1, EVs including large and
-  negative values):
-  - `from_info` round-trips the mix within 1/65535 and the EV within
-    `ev_scale`;
-  - each combo's mix sums to 1;
-  - `range_strategy` equals the reach-weighted average over combos, which
-    equals the class-weighted average of `class_strategies`;
-  - `range_ev` equals the reach-weighted average of mixed EVs;
-  - `combo_rows(class)` covers exactly that class's live combos;
-  - zero total reach and empty ranges don't panic or produce NaN;
-  - the base64 helpers and `SparseRange` round-trip;
-  - `range_notation` round-trips through `holdem`'s range parser for
-    weights in {0, 0.x, 1}.
-- **save/load:** random sequences of hands with or without line data. The
-  byte ranges into `details.jsonl` stay valid across appends and continued
-  sessions, and `streets()` returns what was saved (to quantization).
-- **export:** for random played hands (as in `trainer/tests/selfplay.rs`):
-  - `hand_json` is valid JSON;
-  - every action in the history appears in the Markdown;
-  - amounts in bb equal chips / 100;
-  - the result matches the session net;
-  - nothing panics for hands that end preflop, all-in early, or go 4+-way.
-- **gui pure helpers:**
-  - `sizes::parse_sizes` round-trips with its text form;
-  - `widgets::action_keys` keys are unique and stable;
-  - `theme::action_color` is defined for any action list;
-  - `hand_grid` hit-testing maps every point inside the grid to the right
-    `row*13+col`;
-  - study card-text parsing and `random_cards` never return duplicates or
-    dead cards;
-  - `strategy::class_of` / `valid_class` are consistent with
-    `holdem::combo`.
+### 2. Property-based tests (done)
 
-### 3. Bug review and broader tests
-Two reviewer agents were started and stopped before reporting, so there are
-no review findings yet. Areas to read carefully:
-- **review.rs:** stale `sel`/`class`/`combo` indices after a variant switch
-  (V), after a new hand, or while a running review adds streets.
-  `legacy_view` uses `decisions[0]` and `rs.legacy.min(decisions.len() - 1)`;
-  check the empty case.
-- **app.rs/study.rs:** keyboard shortcuts must not fire while a text field
-  has focus (`read_input` checks `wants_keyboard_input`; verify every
-  screen). Check that study state is rebuilt when the settings fingerprint
-  changes, and that config edits take effect mid-hand.
-- **nodes.rs/review.rs:**
-  - i16 EV quantization when EVs are huge, `ev_scale` is 0, or values are NaN;
-  - card removal in `class_strategies`;
-  - seat and player index mapping in 3-way pots;
-  - re-solved rare nodes;
-  - hands with no solved streets;
-  - cancelled reviews.
-- **save.rs:** appending to `details.jsonl` after a crash or partial write,
-  and continuing a session created by an older version.
-- **More kittest coverage:**
-  - a 3-way hand review;
-  - a legacy (old-format) saved hand;
-  - History keyboard navigation and "Copy export";
-  - sizes editor edits applied to the session;
-  - the GPU option in a non-GPU build (shows the warning, and solves still
-    complete).
-- Size: `details.jsonl` is about 200 KB per reviewed heads-up hand. That's
-  acceptable but could shrink (e.g. drop combos with zero reach, or store
-  the EV more compactly).
+- `trainer/src/nodes/proptests.rs`: storage within quantization, JSON
+  round-trip, grid/bar/rows agreement, class fill, base64, sparse ranges,
+  range notation through `holdem`'s parser. A mutation check (10 planted
+  bugs) caught all 10.
+- `trainer/tests/save_props.rs`: random save sequences (re-saves, reopened
+  stores, partial lines in either file) load back exactly; bad references
+  are errors.
+- `trainer/tests/export_props.rs`: random 2/3/6/9-player hands exported
+  mid-hand, mid-review and reviewed.
+- `gui/src/proptests.rs` (`proptest` is now a gui dev-dependency): sizes
+  text, action keys, action colors, grid hit-testing (helper extracted as
+  `widgets::grid_index_at`), `random_cards`, `range_text`, class indices.
+  5 planted bugs caught.
+
+Found and fixed while writing them:
+- Floats didn't round-trip exactly through saves (serde_json's default f64
+  parsing is off by an ulp for about 9% of values). The workspace now
+  enables serde_json's `float_roundtrip`.
+- A partial last line in `hands.jsonl` (a crash mid-write) swallowed the
+  next saved hand. `save::append_lines` now ends a torn line first (pre-existing
+  bug, from before this branch).
+
+### 3. Bug review (done) and broader tests (partly)
+
+A reviewer pass over 951ca23 found these. All were verified and fixed, with
+regression tests:
+1. With `target = None`, the Review tab showed whatever hand was on the
+   table, even one still in play (revealing the opponents' cards).
+   `review::hand_of` now finds the reviewed hand by id, and
+   `open_review` refuses unfinished hands. Kittest
+   `review_stays_on_its_hand_and_settings_wait_for_the_hand`.
+2. Study's per-combo cache was keyed by a raw `Arc` address (ABA after
+   reuse, which could show stale data or panic on out-of-bounds actions).
+   It now holds the `Arc<NodeView>` and compares with `ptr_eq`. No
+   deterministic test, because the bug needs allocator reuse.
+3. Graded decisions were published before their street's line data. While a
+   re-solve ran, or forever if it was cancelled or failed, the review showed
+   the "older version" legacy view. `Worker::publish` now pushes a street
+   and its decisions together, also on early exit. `line_data.rs` checks
+   the invariant while reviews run (the old code fails it on every run).
+   The legacy view's text now also covers "data couldn't be read".
+4. After a heads-up re-solve, later nodes' `reach_fraction` was measured
+   on the widened ranges. A per-combo correction now restores true shares.
+   New test `re_solved_lines_keep_true_range_shares` (fails without the
+   fix). Node ranges and `hands.reach` deliberately stay the re-solve's,
+   consistent with the grid.
+5. Esc from Study and Sessions reached Setup mid-hand, with no guard. The
+   settings form is now locked while a hand is in play; continuing or
+   starting a session mid-hand is refused.
+6. The header and the grid defaulted to different variants when only one
+   variant's flop solved. They now share a default.
+
+Also, `read_details` bounds-checks the reference against the file size.
+
+Still open from the original list:
+- kittests for a 3-way hand review, a legacy saved hand, History keyboard
+  navigation and "Copy export", and sizes-editor edits applied to the
+  session;
+- shrinking `details.jsonl`, which is about 200 KB per reviewed heads-up
+  hand.
 
 When done, update the README's Testing section if new kinds of tests are
 added, commit on `claude/wizardly-cerf-mkcyak`, push it, and report to the

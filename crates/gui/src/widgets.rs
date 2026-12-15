@@ -261,6 +261,18 @@ pub struct GridOutput {
     pub clicked: Option<usize>,
 }
 
+/// The grid cell (`row * 13 + col`) under a point of a hand grid drawn in
+/// the square `rect`.
+pub fn grid_index_at(rect: Rect, p: Pos2) -> Option<usize> {
+    if !rect.contains(p) || rect.width() <= 0.0 {
+        return None;
+    }
+    let cell = rect.width() / 13.0;
+    let col = (((p.x - rect.left()) / cell) as usize).min(12);
+    let row = (((p.y - rect.top()) / cell) as usize).min(12);
+    Some(row * 13 + col)
+}
+
 /// The 13x13 hand grid: suited hands above the diagonal, offsuit below.
 /// `marks` outline cells (e.g. the hero's hand); `selected` gets a white frame.
 pub fn hand_grid(
@@ -277,14 +289,7 @@ pub fn hand_grid(
     let cell = side / 13.0;
     let label_font = FontId::proportional((cell * 0.3).clamp(8.0, 15.0));
     let sub_font = FontId::proportional((cell * 0.25).clamp(7.0, 12.0));
-    let idx_at = |p: Pos2| -> Option<usize> {
-        if !rect.contains(p) {
-            return None;
-        }
-        let col = (((p.x - rect.left()) / cell) as usize).min(12);
-        let row = (((p.y - rect.top()) / cell) as usize).min(12);
-        Some(row * 13 + col)
-    };
+    let idx_at = |p: Pos2| grid_index_at(rect, p);
     for (g, c) in cells.iter().enumerate().take(NUM_CLASSES) {
         let (row, col) = (g / 13, g % 13);
         let r = Rect::from_min_size(rect.min + vec2(col as f32 * cell, row as f32 * cell), vec2(cell, cell))

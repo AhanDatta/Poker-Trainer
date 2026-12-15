@@ -197,6 +197,7 @@ impl App {
             Some(i) => self.session.history.get(i),
         };
         match hand {
+            Some(h) if !h.is_finished() => self.flash("Finish the hand first, then open the solver review."),
             Some(h) if h.review().is_some() => {
                 let id = h.id;
                 self.review.open(target, id);
@@ -209,10 +210,7 @@ impl App {
 
     /// The hand shown on the review screen.
     pub fn review_hand(&self) -> Option<&LiveHand> {
-        match self.review.target {
-            None => self.current(),
-            Some(i) => self.session.history.get(i),
-        }
+        review::hand_of(&self.hand, &self.session, self.review.target, self.review.hand_id)
     }
 
     /// Opens study mode, resuming the last study unless its settings changed.
@@ -266,6 +264,9 @@ impl App {
 
     pub fn continue_session(&mut self, id: &str) {
         let Some(root) = self.sessions_root.clone() else { return };
+        if !self.hand_finished() {
+            return self.flash("Finish this hand before switching sessions.");
+        }
         if self.session.save_id() == Some(id) {
             self.flash("That's the session you're playing.");
             return;
@@ -292,6 +293,9 @@ impl App {
 
     /// Starts a new session with the current settings.
     pub fn new_session(&mut self) {
+        if !self.hand_finished() {
+            return self.flash("Finish this hand before starting a new session.");
+        }
         if self.session.history.is_empty() && self.session.save_id().is_none() {
             self.screen = Screen::Setup;
             return;

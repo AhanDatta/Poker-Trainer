@@ -448,3 +448,57 @@ fn gpu_backend_reviews_and_says_where_it_solved() {
     }
     assert_eq!(has(&h, "GPU not used"), fell_back, "the review screen shows the fallback note");
 }
+
+/// The review stays on the hand it was opened on: after the next hand is
+/// dealt, the Review tab shows the reviewed hand, never the one in play
+/// (whose opponents' cards it would reveal), and an unfinished hand can't
+/// be opened. Mid-hand, settings are locked however the setup screen is
+/// reached, and sessions can't be switched.
+#[test]
+fn review_stays_on_its_hand_and_settings_wait_for_the_hand() {
+    let app = App::new(Session::new(quick_cfg(4)).unwrap(), "/nonexistent/x.toml".into());
+    let mut h = harness(app);
+    h.run_steps(2);
+    h.state_mut().play();
+    play_reviewed(&mut h, 1);
+    h.state_mut().open_review(None);
+    h.run_steps(2);
+    assert_eq!(h.state().screen, Screen::Review);
+    let reviewed = h.state().review.hand_id.expect("a reviewed hand");
+
+    // Deal the next hand and stop while the hero is to act.
+    h.state_mut().start_hand();
+    h.state_mut().goto(Screen::Table);
+    for _ in 0..2000 {
+        frame(&mut h);
+        if h.state().current().is_some_and(|x| x.hero_to_act()) {
+            break;
+        }
+    }
+    let live = h.state().current().unwrap().id;
+    assert!(live != reviewed && !h.state().current().unwrap().is_finished());
+    h.state_mut().open_review(None);
+    h.run_steps(1);
+    assert_eq!(h.state().screen, Screen::Table, "an unfinished hand doesn't open");
+    assert!(h.state().toast.as_ref().is_some_and(|(t, _)| t.contains("Finish the hand")));
+
+    h.query_all_by_label("Review").next().expect("the Review tab").click();
+    h.run_steps(3);
+    assert_eq!(h.state().screen, Screen::Review);
+    assert_eq!(h.state().review_hand().map(|x| x.id), Some(reviewed), "still the reviewed hand");
+    assert_eq!(h.state().review.hand_id, Some(reviewed));
+
+    // Settings: the setup screen reached mid-hand (as Esc from study or
+    // sessions does) is locked.
+    h.state_mut().screen = Screen::Setup;
+    h.run_steps(2);
+    assert!(has(&h, "A hand is in progress"), "the lock is explained");
+    let before = h.state().session.config.solver.backend;
+    click(&h, "Auto");
+    h.run_steps(1);
+    assert_eq!(h.state().session.config.solver.backend, before, "no edits mid-hand");
+    let hands = h.state().session.history.len();
+    h.state_mut().new_session();
+    assert_eq!(h.state().session.history.len(), hands, "same session");
+    assert_eq!(h.state().current().map(|x| x.id), Some(live), "the hand in play is kept");
+}

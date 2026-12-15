@@ -597,7 +597,21 @@ the turn and flop benchmarks.
   * every bet-menu action gets exactly one frequency category;
   * the frequency score is invariant to scaling the weights, its shares and
     p-values stay in range, and the aggression z-score is standard normal
-    for a perfect mixer.
+    for a perfect mixer;
+  * review line data (random solver nodes, with huge, negative and
+    non-finite EVs): stored mixes and EVs are the solver's to within their
+    16-bit step, and the grid, the whole-range bar and the per-combo rows
+    agree; saved and loaded, nodes and ranges are unchanged; class notation
+    parses back;
+  * saving line data (random saves, re-saves, reopened sessions, and
+    crashes leaving a partial line in either file): every hand and its exact
+    line data load back; corrupted references are errors;
+  * exports of random 2–9-player hands (mid-hand, mid-review, reviewed):
+    valid JSON, one history line per action, amounts in bb and the result
+    match the hand, and results add up to the session's;
+  * GUI helpers: bet-size text round-trips, action keys are unique, raise
+    colors keep their order, grid clicks land on the cell drawn there,
+    random cards avoid dead ones, and the range editor's text parses back.
 * **Scoring and sessions:**
   * a perfect mixer scores ~100 with no leaks;
   * always-the-main-option, over-bluffing and balanced-but-pure play are
@@ -607,7 +621,10 @@ the turn and flop benchmarks.
   * a session can be continued, and quitting mid-review is handled.
 * **Review line data and export:** every decision on a reviewed hand's line
   has both players' data; your graded decisions match it (mix, EV and range
-  frequencies); it survives saving and loading; 3-way pots included.
+  frequencies); it survives saving and loading; 3-way pots included. While
+  a review runs, no graded decision is shown without its line data, and each
+  player's share of the street-start range never grows along a street (also
+  after a re-solve from a rare spot).
 * **Review on the GPU:** the same seeded hands reviewed with `backend =
   "gpu"` and `"auto"` record the same line as on the CPU, with per-combo
   mixes and EVs within the GPU's fast-precision rounding. Without a usable
@@ -619,7 +636,9 @@ the turn and flop benchmarks.
   setup, play hands, open the review, select hands and combos, check that
   the grid's reach-weighted average equals the whole-range bar, copy and
   save exports, explore a spot in study mode, deal flops and turns, type a
-  spot, and continue, start and delete saved sessions.
+  spot, and continue, start and delete saved sessions. The review stays on
+  the hand it was opened on after the next hand is dealt, and settings and
+  sessions can't change mid-hand.
 * **Screenshots:** `cargo run --release -p poker-trainer --example
   screenshots -- OUT_DIR [players] [seed]` plays a scripted hand and saves a
   PNG of each screen (on a headless Linux box, run it under `xvfb-run`).

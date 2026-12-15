@@ -519,6 +519,9 @@ b64_array!(b64_i16, i16, 2);
 b64_array!(b64_f32, f32, 4);
 
 #[cfg(test)]
+mod proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

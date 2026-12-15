@@ -19,4 +19,7 @@ mod table;
 pub mod theme;
 pub mod widgets;
 
+#[cfg(test)]
+mod proptests;
+
 pub use app::{App, Screen};

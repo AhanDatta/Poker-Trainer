@@ -106,7 +106,7 @@ pub fn range_text(weights: &[f32]) -> String {
     Range::from_weights(weights.to_vec()).to_class_string().replace(", ", ",")
 }
 
-fn random_cards(dead: CardSet, n: usize) -> Vec<Card> {
+pub(crate) fn random_cards(dead: CardSet, n: usize) -> Vec<Card> {
     let mut deck: Vec<Card> = Card::all().filter(|c| !dead.contains(*c)).collect();
     deck.shuffle(&mut rand::rng());
     deck.truncate(n);
@@ -145,7 +145,7 @@ pub struct StudyState {
     /// Ranges (and board) from the last solved view, shown while the next solve runs.
     pub last_ranges: Option<(Vec<Vec<f32>>, Vec<Card>)>,
     /// Per-combo table of the shown decision (keyed by the view).
-    hands: Option<(usize, Arc<NodeHands>)>,
+    hands: Option<(Arc<NodeView>, Arc<NodeHands>)>,
 }
 
 impl StudyState {
@@ -485,15 +485,16 @@ impl StudyState {
 
     /// The per-combo table of a solved decision view (cached).
     fn hands_of(&mut self, v: &Arc<NodeView>) -> Option<Arc<NodeHands>> {
-        let key = Arc::as_ptr(v) as usize;
+        // Keyed by the view itself (held, so its address can't be reused by
+        // a later view while cached).
         if let Some((k, h)) = &self.hands {
-            if *k == key {
+            if Arc::ptr_eq(k, v) {
                 return Some(Arc::clone(h));
             }
         }
         let info = v.info.as_ref()?;
         let h = Arc::new(NodeHands::from_info(info, &[]));
-        self.hands = Some((key, Arc::clone(&h)));
+        self.hands = Some((Arc::clone(v), Arc::clone(&h)));
         Some(h)
     }
 }

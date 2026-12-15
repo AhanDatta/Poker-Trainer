@@ -563,24 +563,36 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.add_space(10.0);
             let wide = ui.available_width() > 900.0;
             let form = |app: &mut App, ui: &mut egui::Ui| {
-                for (title, items) in groups(app) {
-                    widgets::section(ui, title, |ui| {
-                        egui::Grid::new(title).num_columns(2).spacing([18.0, 8.0]).min_col_width(190.0).show(
-                            ui,
-                            |ui| {
-                                for item in items {
-                                    let l = ui.label(RichText::new(label(app, item)).color(theme::TEXT));
-                                    let r = control(app, ui, item);
-                                    if l.hovered() || r.hovered() || r.clicked() || r.changed() {
-                                        app.setup_focus = item;
-                                    }
-                                    ui.end_row();
-                                }
-                            },
-                        );
-                    });
-                    ui.add_space(8.0);
+                // Settings apply between hands: the screen can be reached
+                // mid-hand (Esc from study or sessions), so it's locked then.
+                let locked = !app.hand_finished();
+                if locked {
+                    ui.label(
+                        RichText::new("A hand is in progress: finish it to change settings.")
+                            .color(theme::WARN),
+                    );
                 }
+                ui.add_enabled_ui(!locked, |ui| {
+                    for (title, items) in groups(app) {
+                        widgets::section(ui, title, |ui| {
+                            egui::Grid::new(title)
+                                .num_columns(2)
+                                .spacing([18.0, 8.0])
+                                .min_col_width(190.0)
+                                .show(ui, |ui| {
+                                    for item in items {
+                                        let l = ui.label(RichText::new(label(app, item)).color(theme::TEXT));
+                                        let r = control(app, ui, item);
+                                        if l.hovered() || r.hovered() || r.clicked() || r.changed() {
+                                            app.setup_focus = item;
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
             };
             if wide {
                 ui.columns(2, |cols| {

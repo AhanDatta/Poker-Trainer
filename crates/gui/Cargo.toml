@@ -26,5 +26,6 @@ eframe = "0.33"
 egui = "0.33"
 
 [dev-dependencies]
+proptest.workspace = true
 egui_kittest = "0.33"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -126,6 +126,10 @@ pub struct DetailsRef {
 pub fn read_details(path: &Path, at: DetailsRef) -> Result<Vec<StreetSolve>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if at.offset.checked_add(at.len).is_none_or(|end| end > size) {
+        return Err(format!("{}: the hand's data is past the end of the file", path.display()));
+    }
     f.seek(SeekFrom::Start(at.offset)).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; at.len as usize];
     f.read_exact(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -231,24 +235,29 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         // Line data first, so a saved hand never points past its end.
+        // Offsets are relative to the start of this write until it's done.
         let mut refs = Vec::with_capacity(hands.len());
         let mut details = Vec::new();
-        let start = fs::metadata(self.details_path()).map(|m| m.len()).unwrap_or(0);
         for h in hands {
             if h.streets.is_empty() {
-                refs.push(h.details);
+                refs.push(None);
                 continue;
             }
-            let offset = start + details.len() as u64;
+            let offset = details.len() as u64;
             let streets: Vec<&StreetSolve> = h.streets.iter().map(|s| &**s).collect();
             serde_json::to_writer(&mut details, &streets).map_err(io::Error::other)?;
-            refs.push(Some(DetailsRef { offset, len: start + details.len() as u64 - offset }));
+            refs.push(Some(DetailsRef { offset, len: details.len() as u64 - offset }));
             details.push(b'\n');
         }
-        if !details.is_empty() {
-            let mut f = fs::OpenOptions::new().create(true).append(true).open(self.details_path())?;
-            f.write_all(&details)?;
-        }
+        let start = if details.is_empty() { 0 } else { append_lines(&self.details_path(), &details)? };
+        let refs: Vec<Option<DetailsRef>> = hands
+            .iter()
+            .zip(refs)
+            .map(|(h, r)| match r {
+                Some(r) => Some(DetailsRef { offset: start + r.offset, len: r.len }),
+                None => h.details,
+            })
+            .collect();
         let mut buf = Vec::new();
         for (h, r) in hands.iter().zip(&refs) {
             if h.details == *r {
@@ -263,8 +272,7 @@ impl SessionStore {
         // No fsync: it can stall the UI for tens of milliseconds, and the OS
         // writes the data out even if the trainer crashes; after a power
         // cut, a partial last line is skipped on load.
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(self.dir.join(HANDS))?;
-        f.write_all(&buf)?;
+        append_lines(&self.dir.join(HANDS), &buf)?;
         Ok(refs)
     }
 
@@ -317,6 +325,32 @@ impl SessionStore {
             meta.next_id = meta.next_id.max(last + 1);
         }
         Ok(LoadedSession { meta, hands, skipped })
+    }
+}
+
+/// Appends whole lines to a file in one write. A partly written last line
+/// (from a crash mid-write) is ended first, so it can't swallow the first
+/// new line; it's skipped on load as before. Returns the offset where
+/// `lines` start.
+fn append_lines(path: &Path, lines: &[u8]) -> io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let len = f.metadata()?.len();
+    let torn = len > 0 && {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1))?;
+        f.read_exact(&mut last)?;
+        last[0] != b'\n'
+    };
+    if torn {
+        let mut buf = Vec::with_capacity(lines.len() + 1);
+        buf.push(b'\n');
+        buf.extend_from_slice(lines);
+        f.write_all(&buf)?;
+        Ok(len + 1)
+    } else {
+        f.write_all(lines)?;
+        Ok(len)
     }
 }
 
