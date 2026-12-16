@@ -230,3 +230,18 @@ score); first-run guidance was offered and declined. All done:
 Tests: kittests `history_filters_and_score_states`, plus coach-strip checks
 in `setup_play_review_export`; properties for the table layout, log text,
 EV colors, grid sizing and next-mistake.
+
+### 5. Thin ranges looked empty (fixed, 2026-12-16)
+
+The user reported hand 237's turn showing (almost) no combos in their
+range. The data was right: their flop bet was a size the solver uses with
+1.8% of the range, so the turn range was 12 combos, no class above 8%,
+and every cell was drawn nearly empty. The off-equilibrium widening only
+applies below 1.5% (`off_equilibrium_threshold`), so it didn't kick in.
+The user chose a display fix and no change to the solve:
+`widgets::scale_thin` scales heights when the fullest hand is under 25%
+(`THIN_RANGE`), and `thin_note` says so in the grid title (review, legacy
+review, both study grids). `widgets::share_pct` stops small shares
+printing as 0%. The decision strip and history no longer show a cost for
+Best grades.
+

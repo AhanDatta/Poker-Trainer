@@ -125,6 +125,23 @@ pub fn combo_label(ui: &mut Ui, combo: usize, size: f32) -> Response {
     Job::new(size).combo(combo).show(ui)
 }
 
+/// A share (0..=1) as a percentage that doesn't round small shares to 0:
+/// "37%", "0.4%", "0.04%", "<0.01%" ("0%" only for nothing at all).
+pub fn share_pct(x: f64) -> String {
+    let p = 100.0 * x;
+    if p <= 0.0 {
+        "0%".into()
+    } else if p < 0.01 {
+        "<0.01%".into()
+    } else if p >= 1.0 {
+        format!("{p:.0}%")
+    } else if p >= 0.1 {
+        format!("{p:.1}%")
+    } else {
+        format!("{p:.2}%")
+    }
+}
+
 /// The text with its first letter in upper case.
 pub fn capitalize(s: &str) -> String {
     let mut c = s.chars();
@@ -307,6 +324,36 @@ pub struct GridCell {
     pub solid: Option<Color32>,
     /// Second line of text (e.g. EV).
     pub sub: Option<String>,
+}
+
+/// Below this, a range's fullest hand is drawn at full height and the
+/// others in proportion: a thin range (after a line the solver rarely
+/// takes) would otherwise look empty.
+pub const THIN_RANGE: f32 = 0.25;
+
+/// When every hand is only thinly in range, scales the cells' colored
+/// heights so the fullest hand fills its cell. Returns the factor (1 =
+/// unchanged). Solid (EV) cells are left alone.
+pub fn scale_thin(cells: &mut [GridCell]) -> f32 {
+    let max = cells.iter().filter(|c| c.solid.is_none()).map(|c| c.fill).fold(0f32, f32::max);
+    if !(max > 0.0 && max < THIN_RANGE) {
+        return 1.0;
+    }
+    let k = 1.0 / max;
+    for c in cells.iter_mut().filter(|c| c.solid.is_none()) {
+        c.fill = (c.fill * k).min(1.0);
+    }
+    k
+}
+
+/// What a grid's title adds when [`scale_thin`] scaled it by `k`.
+pub fn thin_note(k: f32) -> String {
+    if k <= 1.0 {
+        return String::new();
+    }
+    let p = 100.0 / k;
+    let p = if p < 1.0 { format!("{p:.1}%") } else { format!("{p:.0}%") };
+    format!(" · thin range: heights scaled ×{k:.0} (the fullest hand is {p} in range)")
 }
 
 /// What happened on the grid this frame.

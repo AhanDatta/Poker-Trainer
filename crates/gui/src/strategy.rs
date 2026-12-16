@@ -250,10 +250,10 @@ pub fn class_panel(
     ui.horizontal(|ui| {
         ui.label(RichText::new(&name).size(18.0).strong());
         ui.label(widgets::weak(format!(
-            "{:.2} of {} combos in range ({:.0}%) · class average",
+            "{:.2} of {} combos in range ({}) · class average",
             c.combos,
             c.live,
-            100.0 * c.fill()
+            widgets::share_pct(c.fill() as f64)
         )));
     });
     action_table(ui, &format!("class-{class}"), d, &c.freq, &c.ev, &[]);
@@ -283,7 +283,7 @@ pub fn class_panel(
                 let reach = if r.reach <= 0.0 {
                     "not in range".to_string()
                 } else {
-                    format!("{:.0}% in range", 100.0 * r.reach)
+                    format!("{} in range", widgets::share_pct(r.reach as f64))
                 };
                 ui.label(widgets::small_weak(reach));
                 let mut ev = format!("EV {}", ev_text(r.mixed_ev));

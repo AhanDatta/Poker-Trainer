@@ -66,7 +66,7 @@ pub fn listed(history: &[LiveHand], f: &HistoryFilter) -> Vec<usize> {
 
 /// A verdict as a small colored pill (✔, ?!, ?, ??).
 fn grade_pill(ui: &mut egui::Ui, g: &Grade) -> egui::Response {
-    let loss = if g.loss > 0.5 {
+    let loss = if g.verdict > Verdict::Best && g.loss >= 0.5 {
         format!(", gave up {} ({:.1}% of the pot)", widgets::bb(g.loss.round() as i64), g.loss_pct)
     } else {
         String::new()

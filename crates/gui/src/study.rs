@@ -762,7 +762,7 @@ fn preflop(st: &mut StudyState, ctx: &egui::Context) {
     });
     egui::CentralPanel::default().show(ctx, |ui| {
         view_tabs(ui, &mut st.view, &players, false);
-        let (cells, title) = match (st.view, &node) {
+        let (mut cells, mut title) = match (st.view, &node) {
             (GridView::Strategy, Some(node)) => (
                 node.grid
                     .iter()
@@ -805,6 +805,7 @@ fn preflop(st: &mut StudyState, ctx: &egui::Context) {
                 )
             }
         };
+        title.push_str(&widgets::thin_note(widgets::scale_thin(&mut cells)));
         ui.label(widgets::small_weak(title));
         let avail = ui.available_height() - 60.0;
         let out = widgets::hand_grid(ui, &cells, Some(st.cursor), &[], avail.clamp(260.0, 660.0));
@@ -1049,7 +1050,7 @@ fn postflop(st: &mut StudyState, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         view_tabs(ui, &mut st.view, &players, true);
         let actor = view.as_ref().and_then(|v| v.actor).unwrap_or(0);
-        let (cells, title, data_ok) = match (st.view, &view, &hands) {
+        let (mut cells, mut title, data_ok) = match (st.view, &view, &hands) {
             (GridView::Strategy | GridView::Ev, Some(v), Some(h)) if decision => {
                 let data = NodeData { hands: h, actions: &v.actions, labels: &v.labels, board: &board, pot: v.pot };
                 let classes = data.classes();
@@ -1086,6 +1087,7 @@ fn postflop(st: &mut StudyState, ctx: &egui::Context) {
                 (strategy::range_cells(&ranges[who], &rboard, theme::player_color(who)), title, false)
             }
         };
+        title.push_str(&widgets::thin_note(widgets::scale_thin(&mut cells)));
         ui.label(widgets::small_weak(title));
         let avail = ui.available_height() - 90.0;
         let out = widgets::hand_grid(ui, &cells, Some(st.cursor), &[], avail.clamp(260.0, 660.0));

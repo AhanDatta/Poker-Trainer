@@ -219,7 +219,8 @@ fn coach_strip(ctx: &egui::Context, items: &[CoachItem], rs: &mut ReviewState, f
                         .text(format!("{} ", it.verdict.symbol()), theme::verdict_color(it.verdict))
                         .text(format!("{} {}", it.street.name(), it.label), theme::TEXT)
                         .text(
-                            if it.loss > 0.5 {
+                            // A Best grade gave up (next to) nothing: no cost shown.
+                            if it.verdict > Verdict::Best && it.loss >= 0.5 {
                                 format!("  −{}", widgets::bb(it.loss.round() as i64))
                             } else {
                                 String::new()
@@ -586,7 +587,7 @@ fn line_view(
         });
         ui.add_space(4.0);
         let actor_player = node.player;
-        let (cells, title) = match rs.view {
+        let (mut cells, mut title) = match rs.view {
             GridView::Strategy => (
                 strategy::strategy_cells(&data, &classes),
                 format!("{} · colored height = share of the hand's combos in range", possessive(hand, node.seat, "strategy")),
@@ -599,14 +600,15 @@ fn line_view(
                 (
                     strategy::range_cells(&w, &street.board, theme::player_color(p)),
                     format!(
-                        "{}'s range here: {:.1} combos ({:.0}% of their range at the start of the street)",
+                        "{}'s range here: {:.1} combos ({} of their range at the start of the street)",
                         street.names.get(p).cloned().unwrap_or_default(),
                         total,
-                        100.0 * frac
+                        widgets::share_pct(frac)
                     ),
                 )
             }
         };
+        title.push_str(&widgets::thin_note(widgets::scale_thin(&mut cells)));
         ui.label(widgets::small_weak(title));
         let mut marks = vec![];
         let mark_player = match rs.view {
@@ -1001,7 +1003,7 @@ fn legacy_view(ctx: &egui::Context, hand: &LiveHand, status: &ReviewStatus, rs: 
                     .strong(),
             );
         });
-        let cells: Vec<widgets::GridCell> = d
+        let mut cells: Vec<widgets::GridCell> = d
             .grid
             .iter()
             .enumerate()
@@ -1020,6 +1022,10 @@ fn legacy_view(ctx: &egui::Context, hand: &LiveHand, status: &ReviewStatus, rs: 
                 None => widgets::GridCell::default(),
             })
             .collect();
+        let k = widgets::scale_thin(&mut cells);
+        if k > 1.0 {
+            ui.label(widgets::small_weak(widgets::thin_note(k).trim_start_matches(" · ")));
+        }
         let hero_class = HandClass::of_combo(d.hero_combo).grid_index();
         let avail = ui.available_height() - 160.0;
         widgets::hand_grid(ui, &cells, None, &[(hero_class, theme::GOLD)], avail.clamp(260.0, 600.0));

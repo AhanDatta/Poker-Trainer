@@ -265,6 +265,11 @@ selected decision, so the numbers in different places always agree.
   to the **EV** of each hand or to **each player's range** at that point.
   EV cells are colored against the range's average EV (green better, red
   worse), so differences show even when every hand is ahead.
+  After a line the solver rarely takes, a range can be thin everywhere
+  (e.g. a flop bet made with 1.8% of the range leaves 12 combos, no hand
+  above 8%): then the heights are scaled so the fullest hand fills its
+  cell, and the title says by how much. Tooltips and the side panel keep
+  the true numbers, and small shares show as e.g. 0.4%, not 0%.
 * **Your decision / their decision (right):** your exact combo's mix and EV
   per action, what you chose and what it cost, and which action the random
   number would have picked; for an opponent, the range's mix and how often
@@ -631,7 +636,10 @@ the turn and flop benchmarks.
     its own seat; card names in the hand log become colored cards and
     nothing else changes; EV colors follow EV (above the range's average is
     green, below is red); *Next mistake* visits each mistake once, worst
-    first; every glyph in the GUI's labels exists in its fonts.
+    first; thin ranges scale so the fullest hand fills its cell, keeping
+    proportions (plus a regression test with a real hand's 12-combo turn
+    range); small shares never print as 0%; every glyph in the GUI's
+    labels exists in its fonts.
 * **Scoring and sessions:**
   * a perfect mixer scores ~100 with no leaks;
   * always-the-main-option, over-bluffing and balanced-but-pure play are

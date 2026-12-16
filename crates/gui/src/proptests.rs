@@ -7,7 +7,9 @@ use crate::strategy::{class_of, ev_cells, ev_spread, valid_class};
 use crate::study::{random_cards, range_text};
 use crate::table::{board_cards, table_layout, SeatLayout, BET_SIZE, DEALER_SIZE, POT_LABEL};
 use crate::theme::action_color;
-use crate::widgets::{action_keys, card_token, grid_index_at, Job};
+use crate::widgets::{
+    action_keys, card_token, grid_index_at, scale_thin, share_pct, thin_note, GridCell, Job, THIN_RANGE,
+};
 use egui::{pos2, vec2, Rect};
 use holdem::combo::{combo_cards, HandClass, COMBO_CLASS, NUM_CLASSES, NUM_COMBOS};
 use holdem::{Action, BetSize, Card, CardSet, Range};
@@ -318,6 +320,58 @@ proptest! {
         }
     }
 
+    /// Thin ranges: when every hand is below THIN_RANGE, heights scale so
+    /// the fullest fills its cell, keeping proportions; otherwise nothing
+    /// changes. EV (solid) cells are never touched.
+    #[test]
+    fn thin_ranges_fill_out(cells in prop::collection::vec((0.0f32..1.0, any::<bool>(), 0u8..4), 1..60)) {
+        let mut grid: Vec<GridCell> = cells
+            .iter()
+            .map(|&(f, solid, zero)| GridCell {
+                fill: if zero == 0 { 0.0 } else { f },
+                mix: vec![(1.0, egui::Color32::RED)],
+                solid: solid.then_some(egui::Color32::GREEN),
+                sub: None,
+            })
+            .collect();
+        let before = grid.clone();
+        let max = before.iter().filter(|c| c.solid.is_none()).map(|c| c.fill).fold(0f32, f32::max);
+        let k = scale_thin(&mut grid);
+        prop_assert!(k >= 1.0);
+        prop_assert_eq!(thin_note(k).is_empty(), k == 1.0);
+        if max > 0.0 && max < THIN_RANGE {
+            prop_assert!((k - 1.0 / max).abs() <= 1e-3 * k);
+            let new_max = grid.iter().filter(|c| c.solid.is_none()).map(|c| c.fill).fold(0f32, f32::max);
+            prop_assert!((new_max - 1.0).abs() < 1e-4, "fullest hand at {}", new_max);
+        } else {
+            prop_assert_eq!(k, 1.0);
+        }
+        for (a, b) in before.iter().zip(&grid) {
+            if a.solid.is_some() {
+                prop_assert_eq!(a.fill, b.fill);
+            } else {
+                prop_assert!((b.fill - (a.fill * k).min(1.0)).abs() < 1e-5);
+                prop_assert_eq!(a.fill == 0.0, b.fill == 0.0, "empty stays empty");
+            }
+        }
+    }
+
+    /// Small shares never read as 0%; the text parses back to the share to
+    /// within its rounding.
+    #[test]
+    fn share_pct_keeps_small_shares(x in prop_oneof![Just(0.0f64), 0.0f64..1.0, 0.0f64..0.01, 0.0f64..0.001]) {
+        let t = share_pct(x);
+        prop_assert!(t.ends_with('%'));
+        prop_assert_eq!(t == "0%", x == 0.0, "{} for {}", t, x);
+        if t == "<0.01%" {
+            prop_assert!(x > 0.0 && 100.0 * x < 0.01);
+            return Ok(());
+        }
+        let p: f64 = t.trim_end_matches('%').parse().unwrap();
+        let step = if 100.0 * x >= 1.0 { 0.5 } else if 100.0 * x >= 0.1 { 0.05 } else { 0.005 };
+        prop_assert!((p - 100.0 * x).abs() <= step + 1e-9, "{} for {}", t, x);
+    }
+
     #[test]
     fn random_cards_are_live_and_distinct(dead in any::<u64>(), n in 0usize..60) {
         let dead = CardSet(dead & ((1u64 << 52) - 1));
@@ -446,4 +500,28 @@ fn every_label_glyph_is_in_the_fonts() {
         }
     });
     assert!(missing.is_empty(), "glyphs missing from the fonts: {missing:?}");
+}
+
+/// Hand 237 (a user's export): after a flop bet the solver makes with 1.8%
+/// of the range, the hero's turn range is 12 combos, no hand above 7%. The
+/// grid drew it as empty; scaled, its fullest hand fills a cell and the
+/// title says so.
+#[test]
+fn rare_line_turn_range_is_visible() {
+    let range = Range::parse(
+        "AKo:0.01,K3s:0.01,K2s:0.01,J3s:0.04,J2s:0.01,KTo:0.01,QTo:0.01,T3s:0.01,T2s:0.01,K9o:0.01,Q9o:0.01,J9o:0.01,94s:0.01,93s:0.02,92s:0.02,Q8o:0.01,T8o:0.03,98o:0.07,84s:0.01,83s:0.04,82s:0.02,K7o:0.04,J7o:0.05,T7o:0.03,97o:0.05,73s:0.08,72s:0.05,A6o:0.03,K6o:0.05,Q6o:0.05,J6o:0.01,T6o:0.02,96o:0.03,86o:0.03,76o:0.01,62s:0.03,K5o:0.01,J5o:0.04,85o:0.02,52s:0.03,A4o:0.02,K4o:0.06,Q4o:0.01,94o:0.01,84o:0.01,64o:0.03,43s:0.01,42s:0.01,K3o:0.01,73o:0.02,63o:0.02,53o:0.04,43o:0.01,32s:0.02,K2o:0.02,62o:0.01,52o:0.03,42o:0.01,32o:0.05",
+    )
+    .unwrap();
+    let board = holdem::card::parse_cards("4s Kh 6h Ac").unwrap();
+    let mut cells = crate::strategy::range_cells(range.weights(), &board, egui::Color32::RED);
+    let max = cells.iter().map(|c| c.fill).fold(0f32, f32::max);
+    assert!(max > 0.0 && max <= 0.08, "every hand thinly in range: {max}");
+    let shown = cells.iter().filter(|c| c.fill > 0.0).count();
+    let k = scale_thin(&mut cells);
+    assert!(k > 10.0, "scaled ×{k}");
+    let max = cells.iter().map(|c| c.fill).fold(0f32, f32::max);
+    assert!((max - 1.0).abs() < 1e-4);
+    assert_eq!(cells.iter().filter(|c| c.fill > 0.0).count(), shown, "the same hands");
+    let note = thin_note(k);
+    assert!(note.contains("thin range") && note.contains("% in range"), "{note}");
 }
