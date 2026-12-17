@@ -5,9 +5,15 @@
 //! A hand is written once its review is done, so a crash loses at most the
 //! hands still being reviewed. A partly written last line (from a crash
 //! mid-write) is skipped on load.
+//!
+//! The solver's per-combo data along each hand's line (see
+//! [`crate::nodes`]) is much bigger than the rest of a hand, so it goes to
+//! `details.jsonl`, one line per hand, and the hand records where. It is
+//! read only when a hand's review is opened, so long sessions load fast.
 
 use crate::config::TrainerConfig;
 use crate::hand::LogEntry;
+use crate::nodes::StreetSolve;
 use crate::preflop::PreDecision;
 use crate::profiles::Profile;
 use crate::review::{DecisionReview, ReviewStatus};
@@ -16,12 +22,15 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Version of the save format.
 pub const FORMAT_VERSION: u32 = 1;
 
 const META: &str = "meta.json";
 const HANDS: &str = "hands.jsonl";
+/// Per-hand solver data along the line (one JSON array per line).
+pub const DETAILS: &str = "details.jsonl";
 
 /// Totals shown in the session list.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -96,6 +105,35 @@ pub struct SavedHand {
     pub log: Vec<LogEntry>,
     pub roll_seed: u64,
     pub review: Option<SavedReview>,
+    /// Where the hand's line data is in `details.jsonl` (hands saved before
+    /// it existed have none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<DetailsRef>,
+    /// The line data to save with the hand (written to `details.jsonl`, not
+    /// to the hand's own line).
+    #[serde(skip)]
+    pub streets: Vec<Arc<StreetSolve>>,
+}
+
+/// Byte range of a hand's line in `details.jsonl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailsRef {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Reads one hand's line data from a session's `details.jsonl`.
+pub fn read_details(path: &Path, at: DetailsRef) -> Result<Vec<StreetSolve>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if at.offset.checked_add(at.len).is_none_or(|end| end > size) {
+        return Err(format!("{}: the hand's data is past the end of the file", path.display()));
+    }
+    f.seek(SeekFrom::Start(at.offset)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; at.len as usize];
+    f.read_exact(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&buf).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A session read back from disk.
@@ -184,21 +222,58 @@ impl SessionStore {
         &self.dir
     }
 
-    /// Appends hands (one JSON line each) in a single write.
-    pub fn append_hands(&self, hands: &[SavedHand]) -> io::Result<()> {
+    /// Path of the session's line data.
+    pub fn details_path(&self) -> PathBuf {
+        self.dir.join(DETAILS)
+    }
+
+    /// Appends hands (one JSON line each) in a single write, after their
+    /// line data (one line each in `details.jsonl`). Returns where each
+    /// hand's line data went.
+    pub fn append_hands(&self, hands: &[SavedHand]) -> io::Result<Vec<Option<DetailsRef>>> {
         if hands.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let mut buf = Vec::new();
+        // Line data first, so a saved hand never points past its end.
+        // Offsets are relative to the start of this write until it's done.
+        let mut refs = Vec::with_capacity(hands.len());
+        let mut details = Vec::new();
         for h in hands {
-            serde_json::to_writer(&mut buf, h).map_err(io::Error::other)?;
+            if h.streets.is_empty() {
+                refs.push(None);
+                continue;
+            }
+            let offset = details.len() as u64;
+            let streets: Vec<&StreetSolve> = h.streets.iter().map(|s| &**s).collect();
+            serde_json::to_writer(&mut details, &streets).map_err(io::Error::other)?;
+            refs.push(Some(DetailsRef { offset, len: details.len() as u64 - offset }));
+            details.push(b'\n');
+        }
+        let start = if details.is_empty() { 0 } else { append_lines(&self.details_path(), &details)? };
+        let refs: Vec<Option<DetailsRef>> = hands
+            .iter()
+            .zip(refs)
+            .map(|(h, r)| match r {
+                Some(r) => Some(DetailsRef { offset: start + r.offset, len: r.len }),
+                None => h.details,
+            })
+            .collect();
+        let mut buf = Vec::new();
+        for (h, r) in hands.iter().zip(&refs) {
+            if h.details == *r {
+                serde_json::to_writer(&mut buf, h).map_err(io::Error::other)?;
+            } else {
+                let mut h = h.clone();
+                h.details = *r;
+                serde_json::to_writer(&mut buf, &h).map_err(io::Error::other)?;
+            }
             buf.push(b'\n');
         }
         // No fsync: it can stall the UI for tens of milliseconds, and the OS
         // writes the data out even if the trainer crashes; after a power
         // cut, a partial last line is skipped on load.
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(self.dir.join(HANDS))?;
-        f.write_all(&buf)
+        append_lines(&self.dir.join(HANDS), &buf)?;
+        Ok(refs)
     }
 
     /// Replaces `meta.json` (via a temporary file, so it is never half
@@ -250,6 +325,32 @@ impl SessionStore {
             meta.next_id = meta.next_id.max(last + 1);
         }
         Ok(LoadedSession { meta, hands, skipped })
+    }
+}
+
+/// Appends whole lines to a file in one write. A partly written last line
+/// (from a crash mid-write) is ended first, so it can't swallow the first
+/// new line; it's skipped on load as before. Returns the offset where
+/// `lines` start.
+fn append_lines(path: &Path, lines: &[u8]) -> io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let len = f.metadata()?.len();
+    let torn = len > 0 && {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1))?;
+        f.read_exact(&mut last)?;
+        last[0] != b'\n'
+    };
+    if torn {
+        let mut buf = Vec::with_capacity(lines.len() + 1);
+        buf.push(b'\n');
+        buf.extend_from_slice(lines);
+        f.write_all(&buf)?;
+        Ok(len + 1)
+    } else {
+        f.write_all(lines)?;
+        Ok(len)
     }
 }
 

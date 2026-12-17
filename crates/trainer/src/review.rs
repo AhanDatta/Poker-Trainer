@@ -14,6 +14,7 @@
 use crate::ai::profile_policy;
 use crate::config::{FlopMode, SolverBackend, SolverSettings, VillainRange};
 use crate::fmt::{action_label, ActionContext, BB};
+use crate::nodes::{LineNode, NodeHands, SparseRange, StreetSolve};
 use crate::preflop::{chart_policy, describe, line_range, ChartSet, PreDecision};
 use crate::profiles::Profile;
 use holdem::combo::{combo_index, COMBO_CLASS, NUM_CLASSES};
@@ -146,8 +147,8 @@ impl Verdict {
 
     pub fn symbol(self) -> &'static str {
         match self {
-            Verdict::Best => "✓",
-            Verdict::Good => "✓",
+            Verdict::Best => "✔",
+            Verdict::Good => "✔",
             Verdict::Inaccuracy => "?!",
             Verdict::Mistake => "?",
             Verdict::Blunder => "??",
@@ -271,6 +272,9 @@ pub struct ReviewStatus {
     pub stage_since: Option<Instant>,
     pub progress: Option<Progress>,
     pub decisions: Vec<DecisionReview>,
+    /// Every solved street with the solver's data for each decision on the
+    /// hand's line (both players), for interactive reviews and exports.
+    pub streets: Vec<Arc<StreetSolve>>,
     pub notes: Vec<String>,
     pub finished: bool,
     /// Stopped before completion (the hand was abandoned or the player
@@ -643,87 +647,196 @@ impl<'a> Worker<'a> {
         }
         let pos = |seat: usize| state.position_name(seat);
 
+        let keep = actual_combos(state, &seats);
+        let names: Vec<String> = seats.iter().map(|&s| pos(s).to_string()).collect();
         for (vi, &v) in variants.iter().enumerate() {
             let Some((base, base_expl)) = &solved[vi] else { continue };
+            let start = base.ranges_after(&[]).map_err(|e| e.to_string())?;
+            let mut record = StreetSolve {
+                variant: v,
+                street,
+                board: board.clone(),
+                seats: seats.to_vec(),
+                names: names.clone(),
+                pot,
+                stacks: stacks.to_vec(),
+                ranges: start.iter().map(|r| SparseRange::from_dense(r)).collect(),
+                exploitability_pct: *base_expl,
+                multiway: false,
+                nodes: Vec::new(),
+                notes: Vec::new(),
+            };
             let mut owned: Option<(Solver, f64)> = None;
             let mut offset = 0;
-            for k in 0..actions.len() {
-                let (seat, a) = actions[k];
-                if seat != hero || k >= states.len() {
-                    continue;
-                }
-                let (cur, cur_expl) = match &owned {
-                    Some((s, e)) => (s, *e),
-                    None => (base, *base_expl),
-                };
-                let path: Vec<Step> = actions[offset..k].iter().map(|&(_, a)| Step::Action(a)).collect();
-                let mut info = cur.query(&path).map_err(|e| e.to_string())?;
-                let mut notes = Vec::new();
-                let mut expl = cur_expl;
-                let off = info.reach_fraction.iter().any(|&f| f < setup.settings.off_equilibrium_threshold);
-                if off && k > offset {
-                    let who = if info.reach_fraction[1 - hero_p] < setup.settings.off_equilibrium_threshold {
-                        "Villain"
-                    } else {
-                        "You"
+            // After a re-solve, which widens rare ranges: per player and
+            // combo, the true range over the re-solve's (so later nodes
+            // report true shares of the street-start range).
+            let mut correction: Option<Vec<Vec<f32>>> = None;
+            // A street's graded decisions are published together with its
+            // line data (also when it stops early), so a front end never
+            // sees decisions without the street they belong to.
+            let mut decisions = Vec::new();
+            let finished: Result<(), String> = 'nodes: {
+                for k in 0..actions.len() {
+                    let (seat, a) = actions[k];
+                    if k >= states.len() {
+                        continue;
+                    }
+                    let (cur, cur_expl) = match &owned {
+                        Some((s, e)) => (s, *e),
+                        None => (base, *base_expl),
                     };
-                    let root_ranges = cur.ranges_after(&[]).map_err(|e| e.to_string())?;
-                    let mut r = cur.ranges_after(&path).map_err(|e| e.to_string())?;
-                    floor_ranges(
-                        &mut r,
-                        &root_ranges,
-                        &info.reach_fraction,
-                        setup.settings.off_equilibrium_threshold,
-                    );
-                    let label = format!("{street} re-solve ({})", v.label());
-                    let cfg = self.make_config(&board, &r, states[k], hero_combo, hero_p);
-                    match self.solve(cfg, &label) {
-                        Ok((s, e)) => {
-                            owned = Some((s, e));
-                            offset = k;
-                            info = owned.as_ref().unwrap().0.query(&[]).map_err(|e| e.to_string())?;
-                            expl = e;
-                            notes.push(format!(
+                    let path: Vec<Step> = actions[offset..k].iter().map(|&(_, a)| Step::Action(a)).collect();
+                    let mut info = match cur.query(&path) {
+                        Ok(i) => i,
+                        Err(e) if seat == hero => break 'nodes Err(e.to_string()),
+                        Err(_) => continue,
+                    };
+                    let before = cur.ranges_after(&path).map(|r| r.to_vec()).unwrap_or_default();
+                    let true_before = match &correction {
+                        Some(c) => before
+                            .iter()
+                            .zip(c)
+                            .map(|(r, f)| r.iter().zip(f).map(|(&w, &x)| w * x).collect())
+                            .collect(),
+                        None => before.clone(),
+                    };
+                    let mut notes = Vec::new();
+                    let mut expl = cur_expl;
+                    let mut resolved = false;
+                    let off =
+                        info.reach_fraction.iter().any(|&f| f < setup.settings.off_equilibrium_threshold);
+                    if seat == hero && off && k > offset {
+                        let who =
+                            if info.reach_fraction[1 - hero_p] < setup.settings.off_equilibrium_threshold {
+                                "Villain"
+                            } else {
+                                "You"
+                            };
+                        let (root_ranges, mut r) = match (cur.ranges_after(&[]), cur.ranges_after(&path)) {
+                            (Ok(root), Ok(r)) => (root, r),
+                            (Err(e), _) | (_, Err(e)) => break 'nodes Err(e.to_string()),
+                        };
+                        floor_ranges(
+                            &mut r,
+                            &root_ranges,
+                            &info.reach_fraction,
+                            setup.settings.off_equilibrium_threshold,
+                        );
+                        let label = format!("{street} re-solve ({})", v.label());
+                        let cfg = self.make_config(&board, &r, states[k], hero_combo, hero_p);
+                        match self.solve(cfg, &label) {
+                            Ok((s, e)) => {
+                                let widened = match s.ranges_after(&[]) {
+                                    Ok(w) => w,
+                                    Err(e) => break 'nodes Err(e.to_string()),
+                                };
+                                correction = Some(
+                                    true_before
+                                        .iter()
+                                        .zip(widened.iter())
+                                        .map(|(t, w)| {
+                                            t.iter()
+                                                .zip(w.iter())
+                                                .map(|(&t, &w)| if w > 0.0 { (t / w).min(1.0) } else { 0.0 })
+                                                .collect()
+                                        })
+                                        .collect(),
+                                );
+                                owned = Some((s, e));
+                                offset = k;
+                                info = match owned.as_ref().unwrap().0.query(&[]) {
+                                    Ok(i) => i,
+                                    Err(e) => break 'nodes Err(e.to_string()),
+                                };
+                                expl = e;
+                                resolved = true;
+                                notes.push(format!(
                                 "{who} took a line the solver almost never takes here, so this spot was re-solved from this point."
                             ));
+                            }
+                            Err(e) if e == CANCELLED => break 'nodes Err(e),
+                            Err(e) => notes.push(format!("Re-solve failed: {e}")),
                         }
-                        Err(e) if e == CANCELLED => return Err(e),
-                        Err(e) => notes.push(format!("Re-solve failed: {e}")),
+                    }
+                    let history = (0..k)
+                        .map(|j| {
+                            format!(
+                                "{} {}",
+                                pos(actions[j].0),
+                                action_label(actions[j].1, &context(&states[j]))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    if street == Street::Flop && setup.settings.flop_mode == FlopMode::Fast {
+                        notes.push("Flop solved with sampled river cards (fast mode): approximate.".into());
+                    }
+                    // The solver's data for this node (either player). Reach
+                    // shares come from before any re-solve here (a re-solve
+                    // widens the rare range).
+                    {
+                        let ranges = match (&owned, resolved) {
+                            (Some((s, _)), true) => {
+                                s.ranges_after(&[]).map(|r| r.to_vec()).unwrap_or_default()
+                            }
+                            _ => before.clone(),
+                        };
+                        let mut node = line_node(
+                            &info,
+                            &context(&states[k]),
+                            states[k].pot,
+                            a,
+                            seat,
+                            history_index[k],
+                            &history,
+                            &keep,
+                            &ranges,
+                            &start,
+                            resolved,
+                            expl,
+                            &notes,
+                        );
+                        node.reach_fraction = true_before
+                            .iter()
+                            .zip(start.iter())
+                            .map(|(now, root)| fraction(now, root))
+                            .collect();
+                        record.nodes.push(node);
+                    }
+                    if seat != hero {
+                        continue;
+                    }
+                    let spot = SpotInfo::new(
+                        2,
+                        hero_p == 1,
+                        &states[k].situation(BB),
+                        &setup.menu.postflop,
+                        &info.actions,
+                        history_index[k],
+                    );
+                    match grade(
+                        &info,
+                        &context(&states[k]),
+                        states[k].pot,
+                        hero_combo,
+                        a,
+                        v,
+                        street,
+                        &board,
+                        history,
+                        expl,
+                        notes,
+                        spot,
+                    ) {
+                        Ok(review) => decisions.push(review),
+                        Err(e) => break 'nodes Err(e),
                     }
                 }
-                let history = (0..k)
-                    .map(|j| {
-                        format!("{} {}", pos(actions[j].0), action_label(actions[j].1, &context(&states[j])))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if street == Street::Flop && setup.settings.flop_mode == FlopMode::Fast {
-                    notes.push("Flop solved with sampled river cards (fast mode): approximate.".into());
-                }
-                let spot = SpotInfo::new(
-                    2,
-                    hero_p == 1,
-                    &states[k].situation(BB),
-                    &setup.menu.postflop,
-                    &info.actions,
-                    history_index[k],
-                );
-                let review = grade(
-                    &info,
-                    &context(&states[k]),
-                    states[k].pot,
-                    hero_combo,
-                    a,
-                    v,
-                    street,
-                    &board,
-                    history,
-                    expl,
-                    notes,
-                    spot,
-                )?;
-                self.shared.with_status(|st| st.decisions.push(review));
-            }
+                Ok(())
+            };
+            self.publish(record, decisions);
+            finished?;
 
             if street != Street::River && state.board.len() > need {
                 let (cur, _) = match &owned {
@@ -818,11 +931,31 @@ impl<'a> Worker<'a> {
             }
         }
         let pos = |seat: usize| state.position_name(seat);
+        let keep = actual_combos(state, &seats);
+        let names: Vec<String> = seats.iter().map(|&s| pos(s).to_string()).collect();
         for (vi, &v) in variants.iter().enumerate() {
             let Some((solver, conv)) = &solved[vi] else { continue };
+            let start = solver.ranges_after(&[]).map_err(|e| e.to_string())?;
+            let mut record = StreetSolve {
+                variant: v,
+                street,
+                board: board.clone(),
+                seats: seats.to_vec(),
+                names: names.clone(),
+                pot,
+                stacks: seats.iter().map(|&x| by_seat[x]).collect(),
+                ranges: start.iter().map(|r| SparseRange::from_dense(r)).collect(),
+                exploitability_pct: *conv,
+                multiway: true,
+                nodes: Vec::new(),
+                notes: vec![multiway_note(s.multiway_exact_removal)],
+            };
+            // Published with the street's line data (see the heads-up case).
+            let mut decisions = Vec::new();
+            let mut failed = None;
             for k in 0..actions.len() {
                 let (seat, a) = actions[k];
-                if seat != hero || k >= states.len() {
+                if k >= states.len() {
                     continue;
                 }
                 let path: Vec<Step> = actions[..k].iter().map(|&(_, a)| Step::Action(a)).collect();
@@ -844,6 +977,25 @@ impl<'a> Worker<'a> {
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let notes = vec![multiway_note(s.multiway_exact_removal)];
+                let ranges = solver.ranges_after(&path).map(|r| r.to_vec()).unwrap_or_default();
+                record.nodes.push(line_node(
+                    &info,
+                    &context_multi(&states[k]),
+                    states[k].pot,
+                    a,
+                    seat,
+                    history_index[k],
+                    &history,
+                    &keep,
+                    &ranges,
+                    &start,
+                    false,
+                    *conv,
+                    &[],
+                ));
+                if seat != hero {
+                    continue;
+                }
                 let spot = SpotInfo::new(
                     3,
                     hero_p == 2,
@@ -852,7 +1004,7 @@ impl<'a> Worker<'a> {
                     &info.actions,
                     history_index[k],
                 );
-                let review = grade(
+                match grade(
                     &info,
                     &context_multi(&states[k]),
                     states[k].pot,
@@ -865,8 +1017,17 @@ impl<'a> Worker<'a> {
                     *conv,
                     notes,
                     spot,
-                )?;
-                self.shared.with_status(|st| st.decisions.push(review));
+                ) {
+                    Ok(review) => decisions.push(review),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            self.publish(record, decisions);
+            if let Some(e) = failed {
+                return Err(e);
             }
             if street != Street::River && state.board.len() > need {
                 let path: Vec<Step> = actions.iter().map(|&(_, a)| Step::Action(a)).collect();
@@ -880,6 +1041,19 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Publishes a solved street: its line data and the hero's graded
+    /// decisions on it, in one update.
+    fn publish(&self, record: StreetSolve, decisions: Vec<DecisionReview>) {
+        if record.nodes.is_empty() && decisions.is_empty() {
+            return;
+        }
+        let record = Arc::new(record);
+        self.shared.with_status(|st| {
+            st.decisions.extend(decisions);
+            st.streets.push(record);
+        });
     }
 
     fn make_config(
@@ -1235,6 +1409,49 @@ fn context(st: &BettingState) -> ActionContext {
         all_in_to: st.commit[st.to_act] + st.stack[st.to_act],
         facing_bet: st.current_bet > 0,
         preflop: false,
+    }
+}
+
+/// Combos of the players' actual hands (kept in node data even where the
+/// solver never gets there with them).
+fn actual_combos(state: &HandState, seats: &[usize]) -> Vec<usize> {
+    seats.iter().map(|&s| combo_index(state.hole[s][0], state.hole[s][1])).collect()
+}
+
+/// The solver's data at one decision on the hand's line.
+#[allow(clippy::too_many_arguments)]
+fn line_node(
+    info: &NodeInfo,
+    ctx: &ActionContext,
+    pot: holdem::Chips,
+    taken: Action,
+    seat: usize,
+    history_index: usize,
+    history: &str,
+    keep: &[usize],
+    ranges: &[Vec<f32>],
+    start: &[Vec<f32>],
+    resolved: bool,
+    exploitability_pct: f64,
+    notes: &[String],
+) -> LineNode {
+    let reach_fraction = ranges.iter().zip(start).map(|(now, root)| fraction(now, root)).collect();
+    LineNode {
+        history_index,
+        seat,
+        player: info.player,
+        labels: info.actions.iter().map(|&a| action_label(a, ctx)).collect(),
+        taken: info.actions.iter().position(|&x| x == taken),
+        actions: info.actions.clone(),
+        pot,
+        to_call: ctx.to_call,
+        history: history.to_string(),
+        hands: NodeHands::from_info(info, keep),
+        ranges: ranges.iter().map(|r| SparseRange::from_dense(r)).collect(),
+        reach_fraction,
+        resolved,
+        exploitability_pct,
+        notes: notes.to_vec(),
     }
 }
 

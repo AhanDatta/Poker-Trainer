@@ -1,24 +1,16 @@
 # Poker Trainer
 
-A No-Limit Hold'em trainer for the terminal, written in Rust. Think chess
+A No-Limit Hold'em trainer for the desktop, written in Rust. Think chess
 puzzles, but for NLHE. You're dealt into a hand at a heads-up, 6-max or 9-max
 table, play it from preflop to the river against AI opponents with
-recognizable styles, and afterwards check every postflop decision you made
-against a solver. A separate **solver study** mode lets you browse the
-preflop charts and the solver's strategy in any spot, GTO Wizard style.
+recognizable styles, and afterwards check every postflop decision on the
+hand's line against a solver: yours and your opponents'. Click any hand in
+the range grid to see how each of its combos plays, or export the hand
+(history, setup and solver output) to send to someone for a second opinion.
+A separate **solver study** mode lets you browse the preflop charts and the
+solver's strategy in any spot, GTO Wizard style.
 
-```
-┌ Your decisions ───────────────┐┌ Flop — GTO ranges ──────────────────────────────────────────┐
-│▶ Flop  Bet 1bb (50%)  ?? Blunder││Board 2♠ 4♥ J♦   Pot 2bb                                     │
-│  Turn  Check           ✓ Best  ││You Q♦ 6♠ chose Bet 1bb (50%)                                │
-│  River Call 2bb        ✓ Good  ││?? Blunder  −0.49bb (24.6% of pot) vs. Check                 │
-│                               ││Solver, your hand:                                           │
-│                               ││ Check             ██████████ 100.0%  EV   1.04bb ★ best      │
-│                               ││ Bet 1bb (50%)     ░░░░░░░░░░   0.0%  EV   0.55bb ◀ you       │
-│                               ││ Bet 1.5bb (75%)   ░░░░░░░░░░   0.0%  EV   0.63bb             │
-│                               ││Whole range:  Check 34% · Bet 50% 50% · Bet 75% 16%          │
-│                               ││Your range at this spot (13×13 grid, colored by action) ...  │
-```
+![Hand review: the line on the left, your range's strategy in the middle, the decision and the selected hand on the right](docs/review.png)
 
 ## Status
 
@@ -36,7 +28,9 @@ preflop charts and the solver's strategy in any spot, GTO Wizard style.
 | Rake (no flop, no drop, capped) | ✅ |
 | Solver-based preflop charts (heads-up, 6-max), built in | ✅ |
 | Solver study mode: browse charts and solutions, any line, both ranges, typed spots | ✅ (heads-up exact, 3-way approximate) |
-| Layouts that fit zoomed terminals (~100×30) and grow on big windows; mouse clicks | ✅ |
+| Desktop app (egui): clickable table, actions, grids and timeline; keyboard shortcuts everywhere | ✅ |
+| Interactive review: every decision on the line (both players), per-combo strategies and EVs, ranges, EV grid | ✅ |
+| Hand export (Markdown for people/AI, JSON with per-combo solver data) | ✅ |
 | Session frequency score: how your action frequencies match the solver's mixes, spot by spot | ✅ (heads-up pots) |
 | Random number (0–99) at each decision, for playing mixed strategies | ✅ |
 | Saved sessions: continue, start new, delete | ✅ |
@@ -45,8 +39,9 @@ preflop charts and the solver's strategy in any spot, GTO Wizard style.
 ## Quick start
 
 Requires Rust 1.88 or newer ([rustup](https://rustup.rs); `rustup update`
-if you already have it). Everything else is pure Rust: no system libraries,
-and it builds on Linux, macOS and Windows.
+if you already have it). Everything else is pure Rust, and it builds on
+Linux, macOS and Windows without extra system packages. The app opens a
+window (OpenGL); on Linux it needs a desktop session (X11 or Wayland).
 
 ```bash
 git clone https://github.com/AhanDatta/Poker-Trainer
@@ -58,7 +53,7 @@ Always use `--release`: the solver is far slower in a debug build. To put a
 `poker-trainer` command on your `PATH` (in `~/.cargo/bin`) instead:
 
 ```bash
-cargo install --path crates/tui
+cargo install --path crates/gui
 ```
 
 Optional: build for your exact CPU. Solves were ~10% faster this way on the
@@ -66,7 +61,7 @@ development machine. The binary then only runs on CPUs with the same
 features, which is fine for a local build.
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo install --path crates/tui
+RUSTFLAGS="-C target-cpu=native" cargo install --path crates/gui
 ```
 
 Optional, experimental: heads-up solves on an NVIDIA GPU. This needs the CUDA
@@ -77,60 +72,61 @@ GPU, solves run on the CPU as usual. Details and numbers:
 [crates/solver/cuda/README.md](crates/solver/cuda/README.md).
 
 ```bash
-cargo install --path crates/tui --features gpu
+cargo install --path crates/gui --features gpu
 ```
 
-Use a terminal with Unicode and 256 colors (any modern one; on Windows,
-Windows Terminal).
-
-**Text too small?** A terminal program can't set its own font size, so zoom
-the terminal itself (usually Ctrl/Cmd + and Ctrl/Cmd −). Every screen adapts
-down to about 100×30 characters; on bigger windows the hand grids, cards and
-panels grow to use the space. You can click actions, grid cells and review
-decisions with the mouse (hold Shift to select text instead).
+**Text too small or too big?** Ctrl/Cmd `+` and Ctrl/Cmd `−` zoom the whole
+window (Ctrl/Cmd `0` resets). The table, grids and panels grow with the
+window. Press **?** in the app for the keyboard shortcuts.
 
 Other commands:
 
 ```bash
 cargo run --release -- study                  # open the solver study mode directly
+cargo run --release -- --no-save              # don't save this session
 cargo run --release -- init-config            # writes poker-trainer.toml with every setting
 cargo run --release -- --config my.toml       # use a specific config
 cargo run --release -- --seed 42              # reproducible hands
 cargo run --release -- selfplay --hands 3     # headless: scripted hero + printed reviews (speed check)
 cargo run --release -- import-charts DIR --format lines --players 6 -o charts.txt   # convert your own ranges
-cargo test --workspace                        # unit, property and end-to-end tests
+cargo test --workspace                        # unit, property, end-to-end and GUI tests
 cargo run --release -p solver --example bench -- flop-exact-lean Ks7s2d   # solver benchmarks
 cargo run --release -p solver --example compare -- Ks7s2d                 # fast vs exact accuracy
 ```
 
 ### Keys
 
+Everything can be clicked; the keys are shortcuts (press **?** in the app
+for this list).
+
 | Where | Keys |
 |---|---|
-| Setup | ↑/↓ select · ←/→ change (mode, table size, styles, position, stacks, rake, solver) · Enter play/study (on "Bet sizes": open the size editor) · **O** sessions · **G** frequency score · W save settings · Q Q quit |
-| Table | **F** fold · **C**/**X** check/call · **1–9** bet/raise sizes · **A** largest raise · **N** next hand · **R** solver review · **H** history · **G** frequency score · **S** settings |
-| Review | ↑/↓ choose decision · **Tab** switch GTO / villain's-actual-range solve · **N** next hand · **G** frequency score · Esc back |
-| Sessions | ↑/↓ select · Enter continue (or start a new session) · **D** delete (then **Y**) · Esc back |
-| Study | **F**/**C**/**1–9** take an action · arrows (or click) pick a hand · **Tab** strategy / each player's range · **Backspace** back · **G**/Home start · **N** new random board · **E** type a spot · **P** back to preflop · Esc menu |
+| Setup | **Enter** play / open study · **O** sessions · **G** frequency score · **W** save settings |
+| Table | **F** fold · **C**/**X**/**K** check/call · **1–9** bet/raise sizes · **A** largest raise · **N**/Enter next hand · **R** solver review · **H** history · **G** frequency score · **S**/Esc settings |
+| Review | ⬆/⬇ (or **K**/**J**) previous/next decision on the line · **M** next mistake · **V** switch GTO / villain's-actual-range solve · **N** next hand · Esc back |
+| History | ⬆/⬇ select · Enter open the review · Esc back (click a row to open it) |
+| Study | **F**/**C**/**1–9**/**A** take an action · arrows pick a hand · **Tab** strategy / EV / each player's range · **Backspace**/**B** back · **Home** start of the line · **N** new random board · **E** type a spot · **P** back to preflop · Esc setup |
 
-After you fold, the rest of the hand plays out instantly. Quitting takes Q
-twice within two seconds (any other key cancels), so a stray key press
-doesn't end a session; Ctrl+C quits at once. Either way the session is
-saved (see below).
+After you fold, the rest of the hand plays out instantly. Closing the window
+saves the session (see below); a review still running is cut short.
 
 ### Saved sessions
 
 Every finished hand is saved, with its review, as soon as the review is done.
-Quitting saves the rest; a review still running is cut short. The next time
-you start the trainer it offers to continue a saved session (stats, history,
-reviews and the frequency score carry on), start a new one, or delete old
-ones. The **Session** row on the setup screen (or **O**) opens the same list.
+Closing the window saves the rest; a review still running is cut short. The
+next time you start the trainer it offers to continue a saved session (stats,
+history, reviews and the frequency score carry on), start a new one, or delete
+old ones. The **Sessions** tab (or **O** on the setup screen) opens the same
+list.
 
 Sessions live in `~/.local/share/poker-trainer/sessions` (macOS:
 `~/Library/Application Support/poker-trainer/sessions`; Windows:
 `%APPDATA%\poker-trainer\sessions`). Each is a directory with `meta.json`
-(settings, lineup, summary) and `hands.jsonl` (one hand per line, about 20 KB
-per reviewed hand). Set `sessions_dir` to keep them elsewhere,
+(settings, lineup, summary), `hands.jsonl` (one hand per line, about 20 KB
+per reviewed hand) and `details.jsonl` (the solver's per-combo strategy and
+EV at every decision on each hand's line, about 200 KB per reviewed heads-up
+hand; read only when you open that hand's review). Hands saved by older
+versions have no line data: their review shows your graded decisions only. Set `sessions_dir` to keep them elsewhere,
 `save_sessions = false` to turn saving off, or pass `--no-save` for one run.
 A continued session uses its own saved settings.
 
@@ -159,7 +155,7 @@ It covers your decisions in heads-up pots, from the GTO-range solve.
   * The **score** is 100 × (1 − deviation beyond luck). It is shown with the
     ± that luck alone could move it. Spots with p < 0.05 are listed as
     leaks, biggest first, with the category furthest off (e.g. "Flop IP no
-    bet: Bet 75% 12% vs solver 40% ▼").
+    bet: Bet 75% 12% vs solver 40% ⬇").
 * **Aggression and mixing.** Order each spot's actions from passive to
   aggressive. Place your choice at the midpoint of its interval on the
   solver's cumulative mix: u = F(a−) + p(a)/2.
@@ -175,6 +171,12 @@ It covers your decisions in heads-up pots, from the GTO-range solve.
   equal weights.
 
 The EV grades stay alongside, for actions the solver doesn't take at all.
+
+The **Score** screen (**G**) shows the session's grade counts first, then the
+frequency score in plain words once 20 heads-up decisions are scored
+(before that it says how many it has); the statistics behind it (deviation,
+luck, p-values and every spot) are under *Details*. The top bar shows the
+accuracy after 5 graded decisions and the score after 20.
 
 **Random number.** At each of your decisions the table shows *RNG nn* (0–99,
 independent of the deal). Use it to play mixes: with a 30% bet, bet on 0–29.
@@ -196,25 +198,25 @@ config (`[menu]` and `[solver.flop_future_menu]`).
 
 ### Solver study mode
 
-Set **Mode** to *Solver study* on the setup screen and press Enter (or run
-`poker-trainer study`). It uses the table size, stacks, rake and flop-solving
+Click **Study** in the top bar, or pick *Solver study* on the setup screen
+(or run `poker-trainer study`). It uses the table size, stacks, rake and flop-solving
 settings from the same screen.
 
 1. **Preflop:** click through a line in the charts, seat by seat. The grid
-   shows the acting seat's chart mix per hand; a cell's colored width is the
+   shows the acting seat's chart mix per hand; a cell's colored height is the
    share of that hand still in the seat's range, so you see the range narrow
-   as the line goes on. **Tab** cycles through each player's range.
-2. **Flop:** once two or three players see the flop, type it (`Ks7d2c`) or
-   press Enter for a random one. The flop is solved with the line's ranges,
+   as the line goes on. The tabs above the grid show each player's range.
+2. **Flop:** once two or three players see the flop, click its cards, type
+   it (`Ks7d2c`) or press **Random**. The flop is solved with the line's ranges,
    pot and stacks (your Fast/Exact setting applies; Fast is recommended).
-3. **Browse:** the grid shows the acting player's strategy (colored by
-   action mix; the second row of each cell is the hand's EV in bb on taller
-   windows). The panel lists every action with its frequency over the whole
-   range and for the selected hand, the selected hand's EV per action, and
-   each of its combos. Take any action, the solver's or not, to go down the
-   tree. **Tab** shows each player's range at this point.
-4. **Turn and river:** when a street's betting ends, type the next card (or
-   Enter for a random one). That street is then solved from the ranges the
+3. **Browse:** the grid shows the acting player's strategy, drawn like the
+   hand review's (below); the EV tab colors each hand by its EV. The panel
+   lists every action with its frequency over the whole range and for the
+   selected hand, the selected hand's EV per action, and each of its combos
+   (click one for its own mix). Take any action, the solver's or not, to go
+   down the tree. The range tabs show each player's range at this point.
+4. **Turn and river:** when a street's betting ends, pick the next card (or
+   **Random**). That street is then solved from the ranges the
    previous street narrowed to, with the full bet menu, like the hand
    reviews do. On the development machine (4 cores) a fast flop took ~30 s,
    a turn ~2–8 s, a river well under a second, and a 3-way flop ~1 min.
@@ -223,23 +225,87 @@ settings from the same screen.
    that range widened, so the strategy shown still means something. A note
    says so.
 
-Press **E** to type a spot instead: 2 or 3 players, their ranges in the
+Press **E** (*Type a spot…*) to set up a spot by hand instead: 2 or 3 players, their ranges in the
 usual notation (`22+,A2s+,KTo+`, weights like `AKs:0.5`), pot, stacks and a
 board of 3 to 5 cards (empty = random flop). The editor starts from the
 current spot, with a live grid preview of the range you're editing. **N**
 deals a new random board for the same ranges.
+
+From a hand review, **Explore in Study ↗** opens the spot you're looking at
+(the street's ranges, pot, stacks and board) in study mode, so you can try
+the lines the hand didn't take.
 
 Going back and forth is cheap: finished turn and river solves are kept for
 lines you leave, and solves you abandon before they finish are cancelled.
 Study solves go ahead of hand reviews in the solver queue, and opening study
 mode cancels unfinished hand reviews.
 
+### Hand review
+
+Open it with **R** (or *Solver review*) after a hand, or from the history.
+Everything on the screen comes from the solver's per-combo strategy at the
+selected decision, so the numbers in different places always agree.
+
+* **Your decisions (top strip):** each of your graded decisions, worst
+  first (by the share of the pot given up), with what it cost; click one to
+  jump to it. **M** (or *Next mistake*) steps through those graded
+  Inaccuracy or worse.
+* **The line (left):** every decision on the hand's line in a solved pot,
+  yours and your opponents', street by street. Yours carry their grade; an
+  opponent's is flagged when the solver almost never plays their actual hand
+  that way ("⚠ 2% for their hand"), so you can see where they deviated.
+  ⬆/⬇ step through it.
+* **The grid (center):** the acting player's range at that decision. A
+  cell's **colored height** is the share of that hand's combos still in the
+  range (a short bar = mostly folded out earlier, or only a few combos
+  left after card removal), and its colored segments are the hand's mix,
+  averaged over those combos. The bar under the grid is the whole range's
+  mix, which is exactly the average of the cells weighted the same way.
+  Outlines mark the actual hand (gold: yours). Hover for numbers. Tabs switch
+  to the **EV** of each hand or to **each player's range** at that point.
+  EV cells are colored against the range's average EV (green better, red
+  worse), so differences show even when every hand is ahead.
+  After a line the solver rarely takes, a range can be thin everywhere
+  (e.g. a flop bet made with 1.8% of the range leaves 12 combos, no hand
+  above 8%): then the heights are scaled so the fullest hand fills its
+  cell, and the title says by how much. Tooltips and the side panel keep
+  the true numbers, and small shares show as e.g. 0.4%, not 0%.
+* **Your decision / their decision (right):** your exact combo's mix and EV
+  per action, what you chose and what it cost, and which action the random
+  number would have picked; for an opponent, the range's mix and how often
+  the solver plays the hand they actually held their way.
+* **Selected hand:** click any cell to see that hand class's action table
+  (labeled as a class average) and each of its combos with its own mix,
+  share in range and EV. Click a combo for its details. A combo can play
+  differently from its class's average because of card removal, which is
+  why "your exact combo" and the class's numbers can differ.
+* **V** switches between the GTO-range solve and the villain's-actual-range
+  solve when both were run (*Villain range: both*).
+
+### Exporting a hand
+
+**⬇ Export** in the review (or *Copy export* in the history) gives a
+self-contained write-up to paste into a chat with a person or an AI:
+
+* **Copy as Markdown:** the setup (table size, stacks, blinds, rake, bet
+  sizes, solver settings and the opponents' styles), the hand history with
+  pots and stacks, the board, the result, and at every decision on the line
+  the solver's strategy for the whole range and for the actual hand, with EV
+  per action and the grade. *…with per-hand strategies* adds the acting
+  range's strategy for every hand class at each of your decisions (long, but
+  complete).
+* **Save Markdown file / Save JSON file:** the same as a file; the JSON adds
+  the solver's per-combo data (ranges, mixes and EVs) for tools. Files go to
+  the `exports` folder next to the sessions folder (e.g.
+  `~/.local/share/poker-trainer/exports`); *Open the exports folder* opens
+  it.
+
 ### Grades
 
 Each grade is the EV you lost compared with the best action for your exact
 hand, as a percentage of the pot at the decision:
 
-| ✓ Best | ✓ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
+| ✔ Best | ✔ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
 |---|---|---|---|---|
 | ≤ 1% | ≤ 3% | ≤ 6% | ≤ 12% | > 12% |
 
@@ -253,9 +319,14 @@ either choice grades as Best.
 crates/
   holdem/   cards, 7-card evaluator, ranges, bet menu, N-player engine (side pots, rake)
   solver/   heads-up postflop DCFR solver + approximate 3-player solver (solver::multi)
-  trainer/  preflop charts + importers, AI styles, hand controller, review pipeline, config
-  tui/      the `poker-trainer` binary (ratatui)
+  trainer/  preflop charts + importers, AI styles, hand controller, review pipeline, config,
+            per-combo line data (nodes.rs), hand export (export.rs)
+  gui/      the `poker-trainer` desktop app (eframe/egui)
 ```
+
+The app is a thin layer over `trainer`: solves run on background threads and
+the window repaints while they progress, so the table, review and study
+screens never wait on the solver.
 
 ### One bet menu for the table and the solver
 
@@ -376,6 +447,12 @@ reproduces the exact heads-up solver.
 3. **Off-equilibrium lines (heads-up).** If someone takes a line the solver
    almost never takes, the node is re-solved from that point with floored
    ranges, so the advice stays meaningful against non-GTO opponents.
+4. **Line data.** At every decision on the hand's line (both players), the
+   acting range and the solver's mix and EV per combo are kept (`NodeHands`,
+   about 4 bytes per combo and action), along with both players' ranges.
+   The review grid, the whole-range bar, the class tables, the per-combo
+   rows and the export are all computed from this one table, so they can't
+   disagree.
 
 ### AI opponents
 
@@ -513,8 +590,8 @@ included).
 
 The score's Monte Carlo is capped at about two million draws, with at least
 200 simulated sessions. Spots with a pure mix are counted once instead of
-being drawn. Drawing the history, score and sessions screens takes under
-0.5 ms per frame with 2,000 hands. Solver speed is unchanged: the bet-menu
+being drawn. The history list only lays out the rows on screen, so long
+sessions scroll smoothly. Solver speed is unchanged: the bet-menu
 change behind the categories was benchmarked against the previous commit on
 the turn and flop benchmarks.
 
@@ -537,7 +614,35 @@ the turn and flop benchmarks.
   * every bet-menu action gets exactly one frequency category;
   * the frequency score is invariant to scaling the weights, its shares and
     p-values stay in range, and the aggression z-score is standard normal
-    for a perfect mixer.
+    for a perfect mixer;
+  * review line data (random solver nodes, with huge, negative and
+    non-finite EVs): stored mixes and EVs are the solver's to within their
+    16-bit step, and the grid, the whole-range bar and the per-combo rows
+    agree; saved and loaded, nodes and ranges are unchanged; class notation
+    parses back;
+  * saving line data (random saves, re-saves, reopened sessions, and
+    crashes leaving a partial line in either file): every hand and its exact
+    line data load back; corrupted references are errors;
+  * exports of random 2–9-player hands (mid-hand, mid-review, reviewed):
+    valid JSON, one history line per action, amounts in bb and the result
+    match the hand, and results add up to the session's;
+  * GUI helpers: bet-size text round-trips, action keys are unique, raise
+    colors keep their order, grid clicks land on the cell drawn there (at
+    any aspect ratio), the grid fits its space, random cards avoid dead
+    ones, the grid's cell text fits its cell at any size, and the range
+    editor's text parses back;
+  * GUI layout and text: at any window size from the minimum up and 2–9
+    players, the table's seats, hole cards, bets and dealer button never
+    overlap each other or the board, and each bet sits on the felt nearest
+    its own seat; the felt fills most of the room it gets and a bigger
+    window never gets a smaller table or smaller seats; the side panels
+    leave the middle most of the window; card names in the hand log become colored cards and
+    nothing else changes; EV colors follow EV (above the range's average is
+    green, below is red); *Next mistake* visits each mistake once, worst
+    first; thin ranges scale so the fullest hand fills its cell, keeping
+    proportions (plus a regression test with a real hand's 12-combo turn
+    range); small shares never print as 0%; every glyph in the GUI's
+    labels exists in its fonts.
 * **Scoring and sessions:**
   * a perfect mixer scores ~100 with no leaks;
   * always-the-main-option, over-bluffing and balanced-but-pure play are
@@ -545,6 +650,38 @@ the turn and flop benchmarks.
   * saved sessions round-trip, with stats, score, reviews, rolls and grids
     to 1/10000;
   * a session can be continued, and quitting mid-review is handled.
+* **Review line data and export:** every decision on a reviewed hand's line
+  has both players' data; your graded decisions match it (mix, EV and range
+  frequencies); it survives saving and loading; 3-way pots included. While
+  a review runs, no graded decision is shown without its line data, and each
+  player's share of the street-start range never grows along a street (also
+  after a re-solve from a rare spot).
+* **Review on the GPU:** the same seeded hands reviewed with `backend =
+  "gpu"` and `"auto"` record the same line as on the CPU, with per-combo
+  mixes and EVs within the GPU's fast-precision rounding. Without a usable
+  GPU (or a `gpu` build) the review is the CPU's, bit for bit, and says the
+  GPU wasn't used; the GUI test checks that note shows on the review
+  screen. Run them with `--features gpu` to cover the GPU itself;
+  `CUDA_VISIBLE_DEVICES=-1` checks the fallback in a `gpu` build.
+* **GUI (`egui_kittest`, headless):** scripted sessions click through the
+  setup, play hands, open the review, select hands and combos, check that
+  the grid's reach-weighted average equals the whole-range bar, copy and
+  save exports, explore a spot in study mode, deal flops and turns, type a
+  spot, and continue, start and delete saved sessions. The review stays on
+  the hand it was opened on after the next hand is dealt, and settings and
+  sessions can't change mid-hand. The review's decision strip lists every
+  graded decision once, worst first, and **M** and its entries jump to the
+  right decision; the history's filters (mistakes only, by position) list
+  the right hands and a row click opens its review; the score screen shows
+  the session's grade counts and says when there isn't enough data yet. On
+  a laptop screen (1280×690 points: 1920×1080 at 150% scaling) the action
+  buttons are full size, and the review's grid is tall, with everything
+  under it on screen, its title clear of the *Explore* button, and the same
+  size for your decisions and the opponent's.
+* **Screenshots:** `cargo run --release -p poker-trainer --example
+  screenshots -- OUT_DIR [players] [seed] [width] [height]` plays a scripted
+  hand and saves a PNG of each screen; the window size is in points
+  (default 1440×900). On a headless Linux box, run it under `xvfb-run`.
 * **Debug-build sentinels.** The engine re-checks its invariants after every
   action. The solver checks strategies, reach and values for validity at
   every node. They're free in release builds.

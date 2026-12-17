@@ -2,15 +2,17 @@
 
 use crate::ai::{concrete_preflop, AiPlayer};
 use crate::fmt::{action_verb, bb, ActionContext};
+use crate::nodes::StreetSolve;
 use crate::preflop::{availability, chart_policy, line_range, spot_key, ChartSet, PreDecision};
 use crate::profiles::Profile;
 use crate::review::{Review, ReviewSetup, Snapshot};
-use crate::save::{SavedHand, SavedReview};
+use crate::save::{DetailsRef, SavedHand, SavedReview};
 use holdem::game::{Phase, Settlement};
 use holdem::{Action, BetMenu, Card, CardSet, Chips, Deck, GameError, HandState, Street, TableConfig};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 /// A line of the hand log.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -64,6 +66,9 @@ pub struct LiveHand {
     rng: StdRng,
     /// Seed of the hero's random numbers (see [`LiveHand::roll`]).
     roll_seed: u64,
+    /// Where a saved hand's line data is (read when first needed).
+    details: Option<(PathBuf, DetailsRef)>,
+    loaded: OnceLock<Result<Vec<Arc<StreetSolve>>, String>>,
 }
 
 /// SplitMix64: a well-mixed 64-bit hash.
@@ -101,6 +106,8 @@ impl LiveHand {
             review: None,
             rng,
             roll_seed: mix64(setup.id),
+            details: None,
+            loaded: OnceLock::new(),
         };
         let (sb, bb_seat) = (hand.state.sb_seat(), hand.state.bb_seat());
         hand.push_log(
@@ -128,12 +135,44 @@ impl LiveHand {
             log: self.log.clone(),
             roll_seed: self.roll_seed,
             review: self.review.as_ref().map(|r| r.with_status(SavedReview::from_status)),
+            details: self.details.as_ref().map(|d| d.1),
+            streets: self.review.as_ref().map(|r| r.with_status(|st| st.streets.clone())).unwrap_or_default(),
         }
     }
 
+    /// The solver's data along the hand's line (every solved street with
+    /// each decision on it, by any player): from the running review, or
+    /// read from the saved session the first time it's asked for. Empty for
+    /// hands without a review and for hands saved before this data existed.
+    pub fn streets(&self) -> Result<Vec<Arc<StreetSolve>>, String> {
+        if let Some(r) = &self.review {
+            let live = r.with_status(|st| st.streets.clone());
+            if !live.is_empty() || self.details.is_none() {
+                return Ok(live);
+            }
+        }
+        let Some((path, at)) = &self.details else { return Ok(Vec::new()) };
+        self.loaded
+            .get_or_init(|| {
+                crate::save::read_details(path, *at).map(|v| v.into_iter().map(Arc::new).collect())
+            })
+            .clone()
+    }
+
+    /// Whether the hand has (or had, when saved) line data to show.
+    pub fn has_line_data(&self) -> bool {
+        self.details.is_some()
+            || self.review.as_ref().is_some_and(|r| r.with_status(|st| !st.streets.is_empty()))
+    }
+
     /// A finished hand read back from a save (it can be reviewed, not
-    /// played on).
-    pub fn from_saved(h: SavedHand, menu: BetMenu, charts: Arc<ChartSet>) -> LiveHand {
+    /// played on). `details` is the session's `details.jsonl`.
+    pub fn from_saved(
+        h: SavedHand,
+        menu: BetMenu,
+        charts: Arc<ChartSet>,
+        details: Option<PathBuf>,
+    ) -> LiveHand {
         let n = h.state.num_players();
         let mut rng = StdRng::seed_from_u64(h.id);
         let deck = Deck::shuffled(&mut rng);
@@ -155,6 +194,8 @@ impl LiveHand {
             review,
             rng,
             roll_seed: h.roll_seed,
+            details: details.zip(h.details),
+            loaded: OnceLock::new(),
         }
     }
 
