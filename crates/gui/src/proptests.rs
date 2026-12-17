@@ -5,7 +5,7 @@
 use crate::review::{next_mistake, CoachItem};
 use crate::strategy::{class_of, ev_cells, ev_spread, valid_class};
 use crate::study::{random_cards, range_text};
-use crate::table::{board_cards, table_layout, SeatLayout, BET_SIZE, DEALER_SIZE, POT_LABEL};
+use crate::table::{board_cards, table_layout, SeatLayout, BET_SIZE, DEALER_SIZE};
 use crate::theme::action_color;
 use crate::widgets::{
     action_keys, card_token, grid_index_at, scale_thin, share_pct, thin_note, GridCell, Job, THIN_RANGE,
@@ -155,15 +155,35 @@ proptest! {
 
     /// The grid fits the space (beyond its 240-point minimum), is at most
     /// the given height, never taller than wide, and its cells are at most
-    /// 1.5 times as wide as tall.
+    /// GRID_CELL_ASPECT times as wide as tall; it uses the width it has up
+    /// to that shape.
     #[test]
     fn grid_size_fits(aw in 0.0f32..3000.0, ah in 0.0f32..3000.0, max_h in 200.0f32..900.0) {
+        let aspect = crate::widgets::GRID_CELL_ASPECT;
         let s = crate::widgets::grid_size(vec2(aw, ah), max_h);
         prop_assert!(s.x >= 240.0 && s.y >= 200.0f32.min(240.0));
         prop_assert!(s.x <= aw.max(240.0) + 1e-3);
         prop_assert!(s.y <= ah.min(max_h).max(240.0) + 1e-3);
         prop_assert!(s.y <= s.x + 1e-3);
-        prop_assert!(s.x <= 1.5 * s.y.max(240.0) + 1e-3);
+        prop_assert!(s.x <= aspect * s.y.max(240.0) + 1e-3);
+        let h = ah.min(max_h).max(240.0);
+        prop_assert!(s.x >= aw.min(aspect * h).max(240.0) - 1e-3, "{:?} leaves width unused", s);
+    }
+
+    /// Grid cell text fits its cell: the label ("AKo", the widest) across
+    /// it and the label plus the second line down it, at any cell size;
+    /// and a bigger cell never gets smaller text.
+    #[test]
+    fn grid_fonts_fit(cw in 18.0f32..120.0, ch in 18.0f32..120.0, grow in 1.0f32..2.0) {
+        let (label, sub) = crate::widgets::grid_fonts(cw, ch);
+        prop_assert!(label >= 8.0 && sub >= 7.0 && sub <= label);
+        // Above the minimum sizes (cells under ~20 points), the text fits.
+        if label > 8.0 && sub > 7.0 {
+            prop_assert!(3.0 * 0.62 * label <= 0.6 * cw + 1e-3, "label {} too wide for {}", label, cw);
+            prop_assert!(1.15 * (label + sub) + 0.1 * cw.min(ch) <= ch + 1e-3, "{} + {} too tall for {}", label, sub, ch);
+        }
+        let (l2, s2) = crate::widgets::grid_fonts(cw * grow, ch * grow);
+        prop_assert!(l2 >= label && s2 >= sub);
     }
 
     /// Random cards are distinct, avoid the dead cards, and are as many as
@@ -221,11 +241,11 @@ proptest! {
         prop_assert!(full.contains_rect(felt));
         prop_assert_eq!(t.seats.len(), n);
         let board = board_cards(felt);
-        let label = Rect::from_center_size(pos2(felt.center().x, board[0].top() - POT_LABEL.y / 2.0), POT_LABEL);
+        let label = crate::table::pot_label(felt, t.scale);
         // The board cards and the label (not their bounding box).
         let on_board = |r: Rect| board.iter().chain([&label]).any(|b| b.intersects(r));
         let bet_box = |l: &SeatLayout| Rect::from_center_size(l.bet, BET_SIZE * t.scale);
-        let dealer_box = |l: &SeatLayout| Rect::from_center_size(l.dealer, DEALER_SIZE);
+        let dealer_box = |l: &SeatLayout| Rect::from_center_size(l.dealer, DEALER_SIZE * t.scale);
         let parts = |l: &SeatLayout| [l.plate, l.cards[0], l.cards[1]];
         for (i, a) in t.seats.iter().enumerate() {
             for r in parts(a).iter().chain([&bet_box(a), &dealer_box(a)]) {
@@ -251,6 +271,35 @@ proptest! {
                 }
             }
         }
+    }
+
+    /// The table uses the room it gets: the felt fills most of the width
+    /// or most of the height (up to its size cap), and a bigger window
+    /// never gets a smaller felt or smaller seats.
+    #[test]
+    fn table_grows_with_the_window(n in 2usize..=9, w in 760.0f32..2600.0, h in 540.0f32..1600.0, gw in 1.0f32..1.6, gh in 1.0f32..1.6) {
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+        let t = table_layout(full, n);
+        let felt = t.felt;
+        prop_assert!(felt.width() >= 1499.0 || felt.width() >= 0.7 * w || felt.height() >= 0.7 * h,
+            "{}-handed {}x{}: felt {:?} leaves the room empty", n, w, h, felt);
+        let big = table_layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(w * gw, h * gh)), n);
+        prop_assert!(big.felt.width() >= felt.width() - 1e-3 && big.felt.height() >= felt.height() - 1e-3,
+            "{}-handed: {:?} in {}x{}, {:?} in the bigger window", n, felt, w, h, big.felt);
+        prop_assert!(big.scale >= t.scale - 1e-4);
+    }
+
+    /// The side panels leave the middle (the table, the review's grid)
+    /// most of the window at any width, more as the window widens.
+    #[test]
+    fn panels_leave_the_middle_room(w in 1000.0f32..4000.0, grow in 1.0f32..2.0) {
+        use crate::review::{detail_width, timeline_width};
+        use crate::table::log_width;
+        let middle = |w: f32| w - detail_width(w) - timeline_width(w);
+        prop_assert!(middle(w) >= 0.33 * w, "review middle {} of {}", middle(w), w);
+        prop_assert!(w - log_width(w) >= 0.7 * w);
+        prop_assert!(middle(w * grow) >= middle(w) - 1e-3);
+        prop_assert!(w * grow - log_width(w * grow) >= w - log_width(w) - 1e-3);
     }
 
     /// Card names in log text become cards; nothing else changes.

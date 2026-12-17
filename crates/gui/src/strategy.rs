@@ -183,12 +183,24 @@ pub fn range_summary(ui: &mut egui::Ui, d: &NodeData, width: f32) {
         }
     });
     ui.label(widgets::small_weak(format!(
-        "Whole range: {combos:.1} combos · EV {} · the cells are weighted the same way (colored height = share of the hand's combos in range)",
+        "Whole range {combos:.1} combos · EV {} · a cell's colored height = share of its combos in range",
         ev_text(d.hands.range_ev())
     )));
 }
 
-/// Rows of action | bar | frequency | EV.
+/// Room to leave under a grid for [`range_summary`] (or [`ev_legend`])
+/// and one more line of small text: each on one line.
+pub fn summary_height(ui: &egui::Ui) -> f32 {
+    let row = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+    let small = ui.text_style_height(&egui::TextStyle::Small);
+    let gap = ui.spacing().item_spacing.y;
+    // Space, bar, legend row, two lines, and the panel's bottom margin.
+    4.0 + 16.0 + row + 2.0 * small + 4.0 * gap + 10.0
+}
+
+/// Rows of action | bar | frequency | EV, the best EV starred. `marks`
+/// flag actions (the one taken): gold, with an arrow, and the mark's text
+/// on hover. Narrow enough for the review's side panel.
 pub fn action_table(
     ui: &mut egui::Ui,
     id: &str,
@@ -198,25 +210,40 @@ pub fn action_table(
     marks: &[(usize, &str)],
 ) {
     let best = (0..ev.len()).max_by(|&a, &b| ev[a].total_cmp(&ev[b]));
-    egui::Grid::new(id).num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+    egui::Grid::new(id).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+        ui.label("");
+        ui.label("");
+        ui.label(widgets::small_weak("freq"));
+        ui.label(widgets::small_weak("EV"));
+        ui.end_row();
         for (a, l) in d.labels.iter().enumerate() {
-            ui.horizontal(|ui| {
+            let mark = marks.iter().find(|m| m.0 == a).map(|m| m.1);
+            let color = if mark.is_some() { theme::GOLD } else { theme::TEXT };
+            let row = ui.horizontal(|ui| {
                 widgets::swatch(ui, d.color(a));
-                ui.label(l);
+                let text = RichText::new(l).color(color);
+                ui.label(if mark.is_some() { text.strong() } else { text });
             });
-            widgets::frac_bar(ui, freq[a], d.color(a), vec2(90.0, 12.0));
+            if let Some(m) = mark {
+                row.response.on_hover_text(m);
+            }
+            widgets::frac_bar(ui, freq[a], d.color(a), vec2(64.0, 12.0));
             ui.label(RichText::new(format!("{:5.1}%", 100.0 * freq[a])).monospace());
-            let mut text = format!("EV {}", ev_text(ev[a]));
+            // The number in the table's monospace font, the marks in the
+            // text font (it has the arrow).
+            let mut marks = String::new();
             if Some(a) == best && ev.len() > 1 {
-                text.push_str("  ★");
+                marks.push_str(" ★");
             }
-            for &(m, label) in marks {
-                if m == a {
-                    text.push_str("  ");
-                    text.push_str(label);
-                }
+            if mark.is_some() {
+                marks.push_str(" ⬅");
             }
-            ui.label(RichText::new(text).monospace());
+            let mono = egui::TextStyle::Monospace.resolve(ui.style());
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&ev_text(ev[a]), 0.0, egui::TextFormat { font_id: mono, color, ..Default::default() });
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            job.append(&marks, 0.0, egui::TextFormat { font_id: body, color, ..Default::default() });
+            ui.label(job);
             ui.end_row();
         }
     });
@@ -247,7 +274,7 @@ pub fn class_panel(
         }
         return None;
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(&name).size(18.0).strong());
         ui.label(widgets::weak(format!(
             "{:.2} of {} combos in range ({}) · class average",
@@ -274,7 +301,7 @@ pub fn class_panel(
                 }
                 let segs: Vec<(f32, Color32)> =
                     r.mix.iter().enumerate().map(|(a, &f)| (f, d.color(a))).collect();
-                let bar = widgets::mix_bar(ui, &segs, vec2(110.0, 14.0));
+                let bar = widgets::mix_bar(ui, &segs, vec2(84.0, 14.0));
                 bar.on_hover_ui(|ui| {
                     for (a, l) in d.labels.iter().enumerate() {
                         ui.label(format!("{l}: {:.1}% · EV {}", 100.0 * r.mix[a], ev_text(r.ev[a])));
@@ -287,10 +314,13 @@ pub fn class_panel(
                 };
                 ui.label(widgets::small_weak(reach));
                 let mut ev = format!("EV {}", ev_text(r.mixed_ev));
-                if let Some((_, who)) = actual.filter(|_| is_actual) {
-                    ev.push_str(&format!("  ⬅ {who}"));
+                if is_actual {
+                    ev.push_str(" ⬅");
                 }
-                ui.label(RichText::new(ev).color(if is_actual { theme::GOLD } else { theme::TEXT }));
+                let ev = ui.label(RichText::new(ev).color(if is_actual { theme::GOLD } else { theme::TEXT }));
+                if let Some((_, who)) = actual.filter(|_| is_actual) {
+                    ev.on_hover_text(who);
+                }
                 ui.end_row();
             }
         },
@@ -305,7 +335,7 @@ pub fn class_panel(
 /// One combo's strategy: mix and EV of every action.
 pub fn combo_detail(ui: &mut egui::Ui, d: &NodeData, row: &ComboRow, id: &str) {
     widgets::section(ui, "", |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             Job::new(17.0).combo(row.combo).show(ui);
             ui.label(widgets::weak(if row.reach > 0.0 {
                 format!("{:.0}% of this combo reaches here · EV {}", 100.0 * row.reach, ev_text(row.mixed_ev))

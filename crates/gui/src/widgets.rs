@@ -279,22 +279,56 @@ pub fn swatch(ui: &mut Ui, color: Color32) -> Response {
 
 /// Text on a colored rounded background.
 pub fn pill(ui: &mut Ui, text: impl Into<String>, fg: Color32, bg: Color32) -> Response {
+    pill_text(ui, RichText::new(text.into()).color(fg).strong(), bg)
+}
+
+/// [`pill`] with styled text (e.g. a bigger size).
+pub fn pill_text(ui: &mut Ui, text: RichText, bg: Color32) -> Response {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| ui.label(RichText::new(text.into()).color(fg).strong()))
+        .show(ui, |ui| ui.label(text))
         .response
+}
+
+/// A row of content that wraps, with a button kept at its right end; the
+/// content wraps in the width left of the button instead of running under
+/// it. Returns the button's response.
+pub fn wrapped_with_button(ui: &mut Ui, button: &str, add: impl FnOnce(&mut Ui)) -> Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = ui.painter().layout_no_wrap(button.to_string(), font, Color32::WHITE).size().x;
+    let button_w = text_w + 2.0 * ui.spacing().button_padding.x;
+    ui.horizontal_top(|ui| {
+        let w = (ui.available_width() - button_w - 2.0 * ui.spacing().item_spacing.x).max(80.0);
+        let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+        ui.allocate_ui_with_layout(vec2(w, ui.spacing().interact_size.y), layout, add);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| ui.button(button)).inner
+    })
+    .inner
 }
 
 /// A framed block with a title.
 pub fn section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    section_with(ui, title, false, add)
+}
+
+/// [`section`] as wide as the space it's in (blocks stacked in a panel
+/// line up and use its width).
+pub fn full_section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    section_with(ui, title, true, add)
+}
+
+fn section_with<R>(ui: &mut Ui, title: &str, full: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(theme::CARD_BG)
         .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .corner_radius(6.0)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            if full {
+                ui.set_min_width(ui.available_width());
+            }
             if !title.is_empty() {
                 ui.label(RichText::new(title).color(theme::ACCENT).strong());
                 ui.add_space(2.0);
@@ -374,13 +408,23 @@ pub fn grid_index_at(rect: Rect, p: Pos2) -> Option<usize> {
     Some(row * 13 + col)
 }
 
+/// How much wider than tall a grid cell may get.
+pub const GRID_CELL_ASPECT: f32 = 1.6;
+
 /// Size of a hand grid in the space available: at most `max_height` tall,
-/// cells up to 1.5 times as wide as tall so the grid uses the width it
-/// has, and never taller than wide.
+/// cells up to [`GRID_CELL_ASPECT`] times as wide as tall so the grid uses
+/// the width it has, and never taller than wide.
 pub fn grid_size(avail: egui::Vec2, max_height: f32) -> egui::Vec2 {
     let h = avail.y.min(max_height).max(240.0);
-    let w = avail.x.min(h * 1.5).max(240.0);
+    let w = avail.x.min(h * GRID_CELL_ASPECT).max(240.0);
     vec2(w, h.min(w))
+}
+
+/// Font sizes of a grid cell's hand label and its second line, for cells
+/// `cw` x `ch`: as big as fits ("AKo" across a cell, two lines down it).
+pub fn grid_fonts(cw: f32, ch: f32) -> (f32, f32) {
+    let label = (ch * 0.42).min(cw * 0.3).clamp(8.0, 19.0);
+    (label, (label * 0.85).clamp(7.0, 16.0))
 }
 
 /// The 13x13 hand grid: suited hands above the diagonal, offsuit below.
@@ -398,8 +442,9 @@ pub fn hand_grid(
     let painter = ui.painter_at(rect.expand(2.0));
     let (cw, ch) = (size.x / 13.0, size.y / 13.0);
     let cell = cw.min(ch);
-    let label_font = FontId::proportional((cell * 0.3).clamp(8.0, 15.0));
-    let sub_font = FontId::proportional((cell * 0.25).clamp(7.0, 12.0));
+    let (label_size, sub_size) = grid_fonts(cw, ch);
+    let label_font = FontId::proportional(label_size);
+    let sub_font = FontId::proportional(sub_size);
     let idx_at = |p: Pos2| grid_index_at(rect, p);
     let cell_rect = |g: usize| {
         let (row, col) = (g / 13, g % 13);
@@ -504,16 +549,30 @@ pub fn action_keys(actions: &[Action]) -> Vec<char> {
         .collect()
 }
 
+/// Height of the big buttons under the table and in study mode.
+pub const BIG_BUTTON: f32 = 46.0;
+/// Text size on them.
+pub const BIG_TEXT: f32 = 17.0;
+
 /// A big action button in the action's color, with its key.
 pub fn action_button(ui: &mut Ui, label: &str, key: char, color: Color32, min_width: f32) -> Response {
-    let text = RichText::new(format!("{label}  [{key}]")).color(Color32::WHITE).strong();
+    let text = RichText::new(format!("{label}  [{key}]")).size(BIG_TEXT).color(Color32::WHITE).strong();
     ui.add(
         egui::Button::new(text)
             .fill(color.gamma_multiply(0.85))
             .stroke(Stroke::new(1.0_f32, color))
             .corner_radius(6.0)
-            .min_size(vec2(min_width, 36.0)),
+            .min_size(vec2(min_width, BIG_BUTTON)),
     )
+}
+
+/// A big plain button (next to the action buttons).
+pub fn big_button(text: RichText, fill: Option<Color32>, min_width: f32) -> egui::Button<'static> {
+    let b = egui::Button::new(text.size(BIG_TEXT)).corner_radius(6.0).min_size(vec2(min_width, BIG_BUTTON));
+    match fill {
+        Some(c) => b.fill(c),
+        None => b,
+    }
 }
 
 /// EV heat color: green for positive, red for negative, by size relative to `scale`.

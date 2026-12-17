@@ -203,19 +203,16 @@ fn coach_strip(ctx: &egui::Context, items: &[CoachItem], rs: &mut ReviewState, f
                 let lost: f32 = items.iter().map(|i| i.loss).sum();
                 let bad = items.iter().filter(|i| i.verdict >= Verdict::Inaccuracy).count();
                 let summary = if bad == 0 {
-                    format!("{} graded · all Best or Good", items.len())
+                    "all Best or Good".to_string()
                 } else {
-                    format!(
-                        "{} graded · {bad} to look at · {} given up in all",
-                        items.len(),
-                        widgets::bb(lost.round() as i64)
-                    )
+                    format!("{} given up", widgets::bb(lost.round() as i64))
                 };
-                ui.label(widgets::weak(summary));
-                ui.add_space(8.0);
+                ui.label(widgets::weak(summary))
+                    .on_hover_text(format!("{} graded, {bad} graded Inaccuracy or worse", items.len()));
+                ui.add_space(6.0);
                 for it in items {
                     let selected = rs.sel == Some(it.sel);
-                    let job = widgets::Job::new(14.0)
+                    let job = widgets::Job::new(14.5)
                         .text(format!("{} ", it.verdict.symbol()), theme::verdict_color(it.verdict))
                         .text(format!("{} {}", it.street.name(), it.label), theme::TEXT)
                         .text(
@@ -523,93 +520,102 @@ fn line_view(
     let classes = data.classes();
     let actual = actual_combo(hand, node.seat);
     let class = rs.class.unwrap_or_else(|| strategy::class_of(actual));
-    egui::SidePanel::right("review-detail").default_width(430.0).min_width(330.0).show(ctx, |ui| {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(6.0);
-            let d = decision_for(&status.decisions, street, node);
-            if node.seat == hand.hero {
-                hero_box(ui, hand, node, d, &data, cfg);
-            } else {
-                villain_box(ui, hand, node, &data);
-            }
-            ui.add_space(8.0);
-            widgets::section(ui, "Selected hand", |ui| {
-                let who_label = if node.seat == hand.hero { "your hand" } else { "their hand" };
-                if let Some(c) =
-                    strategy::class_panel(ui, &data, &classes, class, Some((actual, who_label)), rs.combo)
-                {
-                    rs.combo = if rs.combo == Some(c) { None } else { Some(c) };
+    let width = ctx.content_rect().width();
+    egui::SidePanel::right("review-detail").default_width(detail_width(width)).min_width(360.0).show(
+        ctx,
+        |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(6.0);
+                let d = decision_for(&status.decisions, street, node);
+                if node.seat == hand.hero {
+                    hero_box(ui, hand, node, d, &data, cfg);
+                } else {
+                    villain_box(ui, hand, node, &data);
                 }
-                ui.label(widgets::small_weak(
-                    "Click a hand in the grid to inspect it; click a combo for its full strategy.",
-                ));
+                ui.add_space(8.0);
+                widgets::full_section(ui, "Selected hand", |ui| {
+                    let who_label = if node.seat == hand.hero { "your hand" } else { "their hand" };
+                    if let Some(c) =
+                        strategy::class_panel(ui, &data, &classes, class, Some((actual, who_label)), rs.combo)
+                    {
+                        rs.combo = if rs.combo == Some(c) { None } else { Some(c) };
+                    }
+                    ui.label(widgets::small_weak(
+                        "Click a hand in the grid to inspect it; click a combo for its full strategy.",
+                    ));
+                });
+                ui.add_space(8.0);
+                notes_block(ui, street, node, status);
             });
-            ui.add_space(8.0);
-            notes_block(ui, street, node, status);
-        });
-    });
+        },
+    );
     egui::CentralPanel::default().show(ctx, |ui| {
-        // Title.
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(street.street.name()).size(18.0).strong().color(theme::GOLD));
-            widgets::cards_label(ui, &street.board, 18.0);
-            ui.label(RichText::new(format!("· {} to act", who(hand, node.seat))).size(16.0).strong());
+        // Everything fits the panel at the usual sizes; on a short window
+        // the text under the grid scrolls rather than being cut off.
+        let view_h = ui.available_height();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let start = ui.cursor().top();
+        // Title: the street, who acts, the pot and what came before; the
+        // button keeps its place on the right and the title wraps beside it.
+        let explore = widgets::wrapped_with_button(ui, "Explore in Study ↗", |ui| {
+            ui.label(RichText::new(street.street.name()).size(20.0).strong().color(theme::GOLD));
+            widgets::cards_label(ui, &street.board, 20.0);
+            ui.label(RichText::new(format!("· {} to act", who(hand, node.seat))).size(17.0).strong());
             ui.label(widgets::weak(format!(
-                "· pot {}{}",
+                "· pot {}{} · {}",
                 widgets::bb(node.pot),
-                if node.to_call > 0 { format!(" · to call {}", widgets::bb(node.to_call)) } else { String::new() }
-            )));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Explore in Study ↗")
-                    .on_hover_text("Open this street's solve in study mode at this decision, to try lines the hand didn't take")
-                    .clicked()
-                {
-                    cmds.push(Cmd::Explore(Arc::clone(street), ni));
+                if node.to_call > 0 { format!(" · to call {}", widgets::bb(node.to_call)) } else { String::new() },
+                if node.history.is_empty() {
+                    "first to act".to_string()
+                } else {
+                    format!("after {}", node.history)
                 }
-            });
+            )));
         });
-        ui.label(widgets::weak(if node.history.is_empty() {
-            "First to act on this street".to_string()
-        } else {
-            format!("After: {}", node.history)
-        }));
-        ui.add_space(4.0);
-        // View tabs.
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut rs.view, GridView::Strategy, "Strategy");
-            ui.selectable_value(&mut rs.view, GridView::Ev, "EV");
-            for (p, name) in street.names.iter().enumerate() {
-                let seat = street.seats[p];
-                let label = if seat == hand.hero { "Your range".to_string() } else { format!("{name}'s range") };
-                ui.selectable_value(&mut rs.view, GridView::Range(p), RichText::new(label).color(theme::player_color(p)));
-            }
-        });
-        ui.add_space(4.0);
+        if explore
+            .on_hover_text("Open this street's solve in study mode at this decision, to try lines the hand didn't take")
+            .clicked()
+        {
+            cmds.push(Cmd::Explore(Arc::clone(street), ni));
+        }
         let actor_player = node.player;
-        let (mut cells, mut title) = match rs.view {
-            GridView::Strategy => (
-                strategy::strategy_cells(&data, &classes),
-                format!("{} · colored height = share of the hand's combos in range", possessive(hand, node.seat, "strategy")),
-            ),
-            GridView::Ev => (strategy::ev_cells(&classes), format!("{} (bb)", possessive(hand, node.seat, "EV per hand"))),
+        let mut range_note = String::new();
+        let (mut cells, title) = match rs.view {
+            GridView::Strategy => (strategy::strategy_cells(&data, &classes), possessive(hand, node.seat, "strategy")),
+            GridView::Ev => (strategy::ev_cells(&classes), possessive(hand, node.seat, "EV per hand")),
             GridView::Range(p) => {
                 let w = node.ranges.get(p).map(|r| r.to_dense()).unwrap_or_else(|| vec![0.0; 1326]);
                 let total: f32 = node.ranges.get(p).map(|r| r.total()).unwrap_or(0.0);
                 let frac = node.reach_fraction.get(p).copied().unwrap_or(1.0);
-                (
-                    strategy::range_cells(&w, &street.board, theme::player_color(p)),
-                    format!(
-                        "{}'s range here: {:.1} combos ({} of their range at the start of the street)",
-                        street.names.get(p).cloned().unwrap_or_default(),
-                        total,
-                        widgets::share_pct(frac)
-                    ),
-                )
+                range_note = format!(
+                    "{}'s range here: {:.1} combos, {} of their range at the start of the street.",
+                    street.names.get(p).cloned().unwrap_or_default(),
+                    total,
+                    widgets::share_pct(frac)
+                );
+                (strategy::range_cells(&w, &street.board, theme::player_color(p)), format!("{total:.1} combos"))
             }
         };
-        title.push_str(&widgets::thin_note(widgets::scale_thin(&mut cells)));
-        ui.label(widgets::small_weak(title));
+        let thin = widgets::scale_thin(&mut cells);
+        // View tabs, with what the grid shows beside them.
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut rs.view, GridView::Strategy, RichText::new("Strategy").size(16.0));
+            ui.selectable_value(&mut rs.view, GridView::Ev, RichText::new("EV").size(16.0));
+            for (p, name) in street.names.iter().enumerate() {
+                let seat = street.seats[p];
+                let label = if seat == hand.hero { "Your range".to_string() } else { format!("{name}'s range") };
+                let text = RichText::new(label).size(16.0).color(theme::player_color(p));
+                ui.selectable_value(&mut rs.view, GridView::Range(p), text);
+            }
+            ui.add_space(6.0);
+            // Whole, on the next row when it doesn't fit.
+            ui.add(egui::Label::new(widgets::weak(title)).wrap_mode(egui::TextWrapMode::Extend));
+            if thin > 1.0 {
+                let short = format!("thin range: heights ×{thin:.0}");
+                ui.add(egui::Label::new(RichText::new(short).color(theme::WARN)).wrap_mode(egui::TextWrapMode::Extend))
+                    .on_hover_text(widgets::capitalize(widgets::thin_note(thin).trim_start_matches(" · ")));
+            }
+        });
         let mut marks = vec![];
         let mark_player = match rs.view {
             GridView::Range(p) => p,
@@ -619,8 +625,9 @@ fn line_view(
             let color = if seat == hand.hero { theme::GOLD } else { Color32::from_rgb(240, 120, 220) };
             marks.push((strategy::class_of(actual_combo(hand, seat)), color));
         }
-        let avail = ui.available_height() - 110.0;
-        let out = widgets::hand_grid(ui, &cells, Some(class), &marks, avail.clamp(260.0, 640.0));
+        let used = ui.cursor().top() - start;
+        let max_h = (view_h - used - strategy::summary_height(ui)).clamp(260.0, 900.0);
+        let out = widgets::hand_grid(ui, &cells, Some(class), &marks, max_h);
         let width = out.response.rect.width();
         if let Some(g) = out.hovered {
             out.response.on_hover_ui_at_pointer(|ui| {
@@ -635,12 +642,25 @@ fn line_view(
         match rs.view {
             GridView::Strategy => strategy::range_summary(ui, &data, width),
             GridView::Ev => strategy::ev_legend(ui, &classes, width),
-            GridView::Range(_) => {}
+            GridView::Range(_) => {
+                ui.label(widgets::weak(range_note));
+            }
         }
         ui.label(widgets::small_weak(
-            "Outlined: the actual hand (gold: yours). ⬆/⬇ steps through the decisions, M jumps to the next mistake, V switches solves.",
+            "Outlined: the actual hand (gold: yours) · ⬆/⬇ decisions · M next mistake · V other solve",
         ));
+        });
     });
+}
+
+/// Width of the decision panel on the right for a window `width` wide.
+pub fn detail_width(width: f32) -> f32 {
+    (width * 0.34).clamp(400.0, 560.0)
+}
+
+/// Width of the line on the left for a window `width` wide.
+pub fn timeline_width(width: f32) -> f32 {
+    (width * 0.21).clamp(260.0, 320.0)
 }
 
 fn timeline(
@@ -650,7 +670,8 @@ fn timeline(
     streets: &[&Arc<StreetSolve>],
     rs: &mut ReviewState,
 ) {
-    egui::SidePanel::left("timeline").default_width(270.0).min_width(220.0).show(ctx, |ui| {
+    let width = ctx.content_rect().width();
+    egui::SidePanel::left("timeline").default_width(timeline_width(width)).min_width(220.0).show(ctx, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(6.0);
             ui.label(RichText::new("Preflop").color(theme::GOLD).strong());
@@ -775,7 +796,7 @@ fn hero_box(
 ) {
     let combo = actual_combo(hand, hand.hero);
     let row = node.combo_row(combo);
-    widgets::section(ui, "Your decision", |ui| {
+    widgets::full_section(ui, "Your decision", |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("You held");
             widgets::combo_label(ui, combo, 16.0);
@@ -827,7 +848,7 @@ fn hero_box(
                 ui.label(RichText::new("Solver, your exact combo:").color(theme::ACCENT));
                 let mut marks = Vec::new();
                 if let Some(t) = node.taken {
-                    marks.push((t, "⬅ you"));
+                    marks.push((t, "Your action"));
                 }
                 strategy::action_table(ui, "hero-combo", data, &r.mix, &r.ev, &marks);
             }
@@ -857,7 +878,7 @@ fn villain_box(ui: &mut egui::Ui, hand: &LiveHand, node: &LineNode, data: &NodeD
     let combo = actual_combo(hand, seat);
     let row = node.combo_row(combo);
     let taken = node.taken.map(|t| node.labels[t].clone()).unwrap_or_default();
-    widgets::section(ui, &format!("{}'s decision", who(hand, seat)), |ui| {
+    widgets::full_section(ui, &format!("{}'s decision", who(hand, seat)), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(who(hand, seat)).strong());
             ui.label("chose");
@@ -910,7 +931,7 @@ fn villain_box(ui: &mut egui::Ui, hand: &LiveHand, node: &LineNode, data: &NodeD
                     (format!("In line with the solver ({:.0}% with this hand).", 100.0 * f), theme::GOOD)
                 };
                 ui.label(RichText::new(text).color(color));
-                let marks = [(t, "⬅ taken")];
+                let marks = [(t, "The action taken")];
                 strategy::action_table(ui, "villain-combo", data, &r.mix, &r.ev, &marks);
             }
             _ => {
@@ -927,7 +948,7 @@ fn villain_box(ui: &mut egui::Ui, hand: &LiveHand, node: &LineNode, data: &NodeD
 }
 
 fn notes_block(ui: &mut egui::Ui, street: &StreetSolve, node: &LineNode, status: &ReviewStatus) {
-    widgets::section(ui, "Solve", |ui| {
+    widgets::full_section(ui, "Solve", |ui| {
         let what = if street.multiway { "convergence (3-way, approximate)" } else { "exploitability" };
         ui.label(widgets::small_weak(format!(
             "{} solve {what}: {:.2}% of the pot",

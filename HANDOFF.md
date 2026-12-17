@@ -79,8 +79,11 @@ Screenshots on a headless Linux box need `apt-get install -y xvfb
 libxkbcommon-x11-0 libegl1 libgl1-mesa-dri`. Then:
 ```bash
 cargo build --release -p poker-trainer --example screenshots
-xvfb-run -a -s "-screen 0 1440x900x24" ./target/release/examples/screenshots OUT_DIR [players] [seed]
+xvfb-run -a -s "-screen 0 1440x900x24" ./target/release/examples/screenshots OUT_DIR [players] [seed] [width] [height]
 ```
+The size is in points; the window is points × the display's scale. The
+user's laptop is 1920×1080 at 150%, so a maximized window is about
+1280×690 points: check layouts at that size too.
 Gotchas:
 - Don't run `cargo fmt --all`. The base branch isn't rustfmt-clean, so it
   reformats solver files this branch never touched. Run `rustfmt --edition
@@ -245,3 +248,42 @@ review, both study grids). `widgets::share_pct` stops small shares
 printing as 0%. The decision strip and history no longer show a cost for
 Best grades.
 
+### 6. Play and review use the space (2026-12-16)
+
+The user said the UI had a lot of empty space and could be bigger and
+easier to read, in play and review. Their screen is 1920×1080 at 150%
+scaling (about 1280×690 points maximized), which is where it was tuned.
+
+- **Table:** the felt's margins depend on the table size (heads-up has no
+  side seats, so the felt can use nearly the whole width) and grow with
+  the window; the felt can reach 1500 wide (was 1040). Seats scale up with
+  the felt to 1.4× (1.2× at 7–9 players; was capped at 1×), and their text,
+  the bets, the dealer button and the pot line scale with them. Board cards
+  are 22% of the felt's height (up to 132). The hand log is 22% of the
+  window (250–360) with bigger text. The action buttons are 46 tall with
+  17-point text (`widgets::BIG_BUTTON`, `BIG_TEXT`, `big_button`).
+- **Review:** the grid takes the height left after the title and tabs,
+  leaving `strategy::summary_height` for the bar, legend and two lines
+  under it (the panel scrolls if they wrap); cells may be 1.6× as wide as
+  tall (`GRID_CELL_ASPECT`), and the cell text grows with the cell
+  (`widgets::grid_fonts`, up to 19 points; it was stuck at 8). Rows above
+  the grid are merged: the title carries the pot and what came before
+  (`widgets::wrapped_with_button` keeps it clear of *Explore in Study*),
+  the tabs carry a short caption, and range details and the thin-range
+  note moved under the grid / into a hover. The decision strip fits one
+  row (its summary is just the bb given up). The side panels have widths
+  from the window (`review::detail_width`, `timeline_width`), and the
+  action tables are narrow enough for them (an "EV" header instead of a
+  prefix, the taken action in gold with ⬅ instead of "⬅ taken"), so the
+  panel no longer widens for an opponent's decision and the grid keeps its
+  size as you step through the line. The right panel's blocks use its
+  full width (`widgets::full_section`).
+- Study mode shares the grid and buttons, so it got the bigger cell text
+  and buttons too.
+
+Tests: kittest `layout_fills_a_laptop_screen` (planted regressions: a
+grid capped at 300, no room under it, wide marks moving the panel, each
+fail it); properties `table_grows_with_the_window`,
+`panels_leave_the_middle_room`, `grid_fonts_fit`, and `grid_size_fits`
+now checks the grid uses its width. No benchmark: layout is a few
+rectangles per frame.

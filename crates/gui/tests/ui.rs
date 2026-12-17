@@ -620,3 +620,73 @@ fn history_filters_and_score_states() {
         assert!(has(&h, "not enough data yet"));
     }
 }
+
+/// The top of the widget whose label contains `text`, and its rect.
+fn rect_of(h: &Harness<'static, App>, text: &str) -> egui::Rect {
+    h.query_all_by_label_contains(text).next().unwrap_or_else(|| panic!("no {text:?}")).rect()
+}
+
+/// On a laptop screen (1920x1080 at 150% scaling: 1280x690 points), the
+/// table's buttons are big, and the review's grid takes the room it has:
+/// tall, with everything under it on screen, the title clear of its
+/// button, and the same size for every decision (the side panels don't
+/// change width with their content).
+#[test]
+fn layout_fills_a_laptop_screen() {
+    let (w, ht) = (1280.0, 690.0);
+    let app = App::new(Session::new(quick_cfg(3)).unwrap(), "/nonexistent/x.toml".into());
+    let mut h = Harness::builder().with_size([w, ht]).build_state(|ctx, app: &mut App| app.ui(ctx), app);
+    h.run_steps(2);
+    h.state_mut().play();
+    for _ in 0..2000 {
+        frame(&mut h);
+        if h.state().current().is_some_and(|x| x.hero_to_act()) {
+            break;
+        }
+    }
+    frame(&mut h);
+    let key = if has(&h, "[C]") { "[C]" } else { "[F]" };
+    let b = rect_of(&h, key);
+    assert!(b.height() >= poker_trainer::widgets::BIG_BUTTON - 0.5, "action button {b:?}");
+    assert!(b.bottom() <= ht, "action button {b:?} off screen");
+
+    play_reviewed(&mut h, 1);
+    h.state_mut().open_review(None);
+    h.run_steps(3);
+    assert_eq!(h.state().screen, Screen::Review);
+    let measure = |h: &Harness<'static, App>| {
+        let tabs = rect_of(h, "Strategy");
+        let below = rect_of(h, "a cell's colored height");
+        let hint = rect_of(h, "Outlined: the actual hand");
+        let panel = rect_of(h, "Selected hand");
+        let title = rect_of(h, "· pot ");
+        let explore = rect_of(h, "Explore in Study");
+        (below.top() - tabs.bottom(), hint.bottom(), panel.left(), title, explore)
+    };
+    let (grid, hint, panel, title, explore) = measure(&h);
+    // The grid plus its bar and legend: the grid alone was under 300
+    // points tall here before it took the free height.
+    assert!(grid >= 400.0, "grid area only {grid} tall");
+    assert!(hint <= ht, "the hint under the grid ends at {hint}, off screen");
+    assert!(!title.intersects(explore), "title {title:?} under the button {explore:?}");
+    // An opponent's decision: same panel width, same grid.
+    let hero = h.state().review_hand().unwrap().hero;
+    let villain = {
+        let hand = h.state().review_hand().unwrap();
+        let streets = hand.streets().unwrap();
+        let variant = streets[0].variant;
+        let line: Vec<_> = streets.iter().filter(|s| s.variant == variant).collect();
+        line.iter()
+            .enumerate()
+            .find_map(|(si, s)| s.nodes.iter().position(|n| n.seat != hero).map(|ni| (si, ni)))
+            .unwrap()
+    };
+    h.state_mut().review.sel = Some(villain);
+    h.state_mut().review.class = None;
+    h.run_steps(3);
+    assert!(has(&h, "'s decision"));
+    let (grid2, hint2, panel2, _, _) = measure(&h);
+    assert_eq!(panel, panel2, "the decision panel moved");
+    assert_eq!(grid, grid2, "the grid changed size");
+    assert!(hint2 <= ht);
+}

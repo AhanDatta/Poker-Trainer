@@ -1,7 +1,9 @@
 //! Plays scripted hands in a real window and saves screenshots of every
 //! screen (used to check the GUI; run under a display, e.g. `xvfb-run`):
 //!
-//! `cargo run --release -p poker-trainer --example screenshots -- OUT_DIR [players] [seed]`
+//! `cargo run --release -p poker-trainer --example screenshots -- OUT_DIR [players] [seed] [width] [height]`
+//!
+//! The size is in points (the window is `points × display scale` pixels).
 
 use egui::ViewportCommand;
 use holdem::{Action, Street};
@@ -258,6 +260,8 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
     let players: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2);
     let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(7);
+    let width: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1440.0);
+    let height: f32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(900.0);
     let mut cfg = TrainerConfig {
         seed: Some(seed),
         players,
@@ -283,7 +287,7 @@ fn main() {
         shot_after: None,
     };
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([width, height]),
         ..Default::default()
     };
     eframe::run_native("Poker Trainer screenshots", opts, Box::new(|_cc| Ok(Box::new(Runner { d }))))

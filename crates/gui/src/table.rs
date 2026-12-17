@@ -14,7 +14,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     keys(app);
     let mut cmd = None;
-    egui::SidePanel::right("log").default_width(320.0).min_width(240.0).show(ctx, |ui| {
+    let side = log_width(ctx.content_rect().width());
+    egui::SidePanel::right("log").default_width(side).min_width(240.0).show(ctx, |ui| {
         if let Some(hand) = app.current() {
             cmd = log_panel(ui, hand);
         }
@@ -23,7 +24,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.open_review(None);
     }
     egui::TopBottomPanel::bottom("actions")
-        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 12)))
         .show(ctx, |ui| actions_panel(app, ui));
     egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ctx, |ui| {
         if let Some(hand) = app.current() {
@@ -92,11 +93,24 @@ fn seat_name(hand: &LiveHand, seat: usize, show_style: bool) -> String {
     }
 }
 
+/// Width of the hand log beside the table for a window `width` wide.
+pub fn log_width(width: f32) -> f32 {
+    (width * 0.22).clamp(250.0, 360.0)
+}
+
+/// Room around the felt for the seats that stick out of it: heads-up has
+/// seats only at the top and bottom, so the felt can use nearly the whole
+/// width; with more players the side seats need room too.
+pub fn felt_margins(full: Rect, n: usize) -> Vec2 {
+    let side = if n == 2 { 36.0f32.max(full.width() * 0.03) } else { 110.0f32.max(full.width() * 0.11) };
+    vec2(side, 48.0f32.max(full.height() * 0.075))
+}
+
 /// Where the felt goes in `full`: a stadium of fixed proportions, centered,
 /// leaving room around it for the seats.
-pub fn felt_rect(full: Rect) -> Rect {
-    let avail = full.shrink2(vec2(110.0, 44.0));
-    let w = avail.width().min(avail.height() * 1.8).clamp(320.0, 1040.0);
+pub fn felt_rect(full: Rect, n: usize) -> Rect {
+    let avail = full.shrink2(felt_margins(full, n));
+    let w = avail.width().min(avail.height() * 1.8).clamp(320.0, 1500.0);
     // Taller than 1.8:1 on a narrow area: the seats need the height.
     let h = (w / 1.8).max(avail.height().min(310.0)).min(avail.height()).max(160.0);
     Rect::from_center_size(full.center(), vec2(w, h))
@@ -115,12 +129,12 @@ pub fn seat_points(rect: Rect, n: usize) -> Vec<Pos2> {
         .collect()
 }
 
-/// Room above the board for the street and pot line.
-pub const POT_LABEL: Vec2 = vec2(200.0, 26.0);
+/// Room above the board for the street and pot line (at full scale).
+pub const POT_LABEL: Vec2 = vec2(220.0, 30.0);
 
 /// The five board cards, centered on the felt.
 pub fn board_cards(rect: Rect) -> [Rect; 5] {
-    let ch = (rect.height() * 0.2).clamp(44.0, 96.0);
+    let ch = (rect.height() * 0.22).clamp(44.0, 132.0);
     let cw = ch * 0.72;
     let gap = ch * 0.1;
     let total_w = 5.0 * cw + 4.0 * gap;
@@ -152,9 +166,9 @@ pub fn exit_point(r: Rect, p: Pos2, d: Vec2) -> Pos2 {
 /// One seat's layout: the nameplate, the hole cards (on the side facing
 /// the middle of the table) and the bet (in front of both).
 /// Room a bet label (chip and amount) takes at full scale.
-pub const BET_SIZE: Vec2 = vec2(80.0, 24.0);
-/// Room the dealer button takes.
-pub const DEALER_SIZE: Vec2 = vec2(22.0, 22.0);
+pub const BET_SIZE: Vec2 = vec2(90.0, 26.0);
+/// Room the dealer button takes at full scale.
+pub const DEALER_SIZE: Vec2 = vec2(24.0, 24.0);
 
 /// One seat's layout: the nameplate, the hole cards (on the side facing
 /// the middle of the table) and the bet (in front of both).
@@ -173,14 +187,14 @@ pub struct TableLayout {
     pub seats: Vec<SeatLayout>,
 }
 
-/// How big the seats are drawn (1 = full size): smaller on a small felt
-/// or a full table.
+/// How big the seats are drawn (1 = full size): with the felt, so a big
+/// window gets big seats; smaller on a full table.
 pub fn seat_scale(felt: Rect, n: usize) -> f32 {
     let s = (felt.height() / 420.0).min(felt.width() / 760.0);
     if n > 6 {
-        (s * 0.88).clamp(0.66, 1.0)
+        (s * 0.88).clamp(0.66, 1.2)
     } else {
-        s.clamp(0.72, 1.0)
+        s.clamp(0.72, 1.4)
     }
 }
 
@@ -190,20 +204,20 @@ fn rotate(v: Vec2, deg: f32) -> Vec2 {
 }
 
 pub fn table_layout(full: Rect, n: usize) -> TableLayout {
-    let felt = felt_rect(full);
+    let felt = felt_rect(full, n);
     let s = seat_scale(felt, n);
     let center = felt.center();
     let board = board_cards(felt);
-    let label = Rect::from_center_size(pos2(center.x, board[0].top() - POT_LABEL.y / 2.0), POT_LABEL);
+    let label = pot_label(felt, s);
     // Plates and cards.
     let mut seats: Vec<(Pos2, Rect, [Rect; 2], Vec2)> = Vec::new();
     for (k, p) in seat_points(felt, n).into_iter().enumerate() {
         let is_hero = k == 0;
         let plate =
-            Rect::from_center_size(p, if is_hero { vec2(200.0, 52.0) } else { vec2(168.0, 48.0) } * s);
+            Rect::from_center_size(p, if is_hero { vec2(214.0, 60.0) } else { vec2(180.0, 54.0) } * s);
         let ch = if is_hero { 96.0 } else { 56.0 } * s;
         let cw = ch * 0.72;
-        let gap = 4.0;
+        let gap = 4.0 * s;
         let to_mid = center - p;
         let (x0, y) = if !is_hero && to_mid.y.abs() < 0.3 * felt.height() / 2.0 {
             // Level with the middle: cards beside the plate, toward the middle.
@@ -257,21 +271,29 @@ pub fn table_layout(full: Rect, n: usize) -> TableLayout {
         // The dealer button: outer side of the plate, else the inner side,
         // else above or below it.
         let outer = if p.x < center.x - 1.0 { -1.0 } else { 1.0 };
-        let half = plate.width() / 2.0 + 16.0;
+        let dealer_size = DEALER_SIZE * s;
+        let half = plate.width() / 2.0 + dealer_size.x * 0.7;
         let tries = [
             *p + vec2(outer * half, 0.0),
             *p - vec2(outer * half, 0.0),
-            plate.center_top() + vec2(plate.width() * 0.35, -14.0),
-            plate.center_bottom() + vec2(plate.width() * 0.35, 14.0),
+            plate.center_top() + vec2(plate.width() * 0.35, -dealer_size.y * 0.65),
+            plate.center_bottom() + vec2(plate.width() * 0.35, dealer_size.y * 0.65),
         ];
         let dealer = tries
             .into_iter()
-            .find(|&c| free(Rect::from_center_size(c, DEALER_SIZE), &taken, full))
+            .find(|&c| free(Rect::from_center_size(c, dealer_size), &taken, full))
             .unwrap_or(tries[0]);
-        taken.push(Rect::from_center_size(dealer, DEALER_SIZE));
+        taken.push(Rect::from_center_size(dealer, dealer_size));
         out.push(SeatLayout { plate: *plate, cards: *cards, bet, dealer });
     }
     TableLayout { felt, scale: s, seats: out }
+}
+
+/// The street and pot line above the board.
+pub fn pot_label(felt: Rect, scale: f32) -> Rect {
+    let board = board_cards(felt);
+    let size = POT_LABEL * scale;
+    Rect::from_center_size(pos2(felt.center().x, board[0].top() - size.y / 2.0), size)
 }
 
 /// Seats around the felt, the board and the pot in the middle.
@@ -303,12 +325,9 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
     // Above the board, centered: the street and the pot.
     let top = board[0].top();
     let street = if hand.is_finished() { "Hand over".to_string() } else { st.street.to_string() };
-    let street = painter.layout_no_wrap(street, FontId::proportional(13.0), Color32::from_white_alpha(150));
-    let pot = painter.layout_no_wrap(
-        format!("Pot {}", bb(st.pot())),
-        FontId::proportional(18.0),
-        Color32::from_rgb(250, 230, 160),
-    );
+    let street = painter.layout_no_wrap(street, font(15.0), Color32::from_white_alpha(160));
+    let pot =
+        painter.layout_no_wrap(format!("Pot {}", bb(st.pot())), font(22.0), Color32::from_rgb(250, 230, 160));
     let x = center.x - (street.size().x + 10.0 + pot.size().x) / 2.0;
     let y = top - 4.0;
     painter.galley(pos2(x, y - street.size().y - 2.0), street.clone(), Color32::WHITE);
@@ -352,14 +371,14 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
             box_rect.left_top() + vec2(10.0, 6.0) * scale,
             Align2::LEFT_TOP,
             seat_name(hand, seat, show_style),
-            font(14.0),
+            font(16.0),
             name_color.gamma_multiply(alpha),
         );
         painter.text(
             box_rect.right_top() + vec2(-10.0, 6.0) * scale,
             Align2::RIGHT_TOP,
             st.position_name(seat),
-            font(13.0),
+            font(15.0),
             theme::GOLD.gamma_multiply(alpha),
         );
         let status = if folded {
@@ -373,7 +392,7 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
             box_rect.left_bottom() + vec2(10.0, -6.0) * scale,
             Align2::LEFT_BOTTOM,
             status,
-            font(15.0),
+            font(18.0),
             if st.is_all_in(seat) && !folded { theme::BAD } else { theme::TEXT.gamma_multiply(alpha) },
         );
         if let Some(s) = hand.settlement().filter(|_| hand.is_finished()) {
@@ -383,7 +402,7 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
                     box_rect.right_bottom() + vec2(-10.0, -6.0) * scale,
                     Align2::RIGHT_BOTTOM,
                     widgets::signed_bb(net),
-                    font(15.0),
+                    font(18.0),
                     theme::net_color(net),
                 );
             }
@@ -391,19 +410,25 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
         // The bet in front of the seat: a chip and the amount, centered.
         let commit = st.street_commit[seat];
         if commit > 0 {
-            let text = painter.layout_no_wrap(bb(commit), font(14.0), Color32::WHITE);
-            let w = 18.0 + 6.0 + text.size().x;
+            let text = painter.layout_no_wrap(bb(commit), font(16.0), Color32::WHITE);
+            let r = 9.0 * scale;
+            let w = 2.0 * r + 6.0 * scale + text.size().x;
             let left = lay.bet.x - w / 2.0;
-            let pill = Rect::from_min_size(pos2(left - 4.0, lay.bet.y - 12.0), vec2(w + 10.0, 24.0));
-            painter.rect_filled(pill, 12.0, Color32::from_black_alpha(110));
-            let chip = pos2(left + 9.0, lay.bet.y);
-            painter.circle_filled(chip, 8.0, Color32::from_rgb(220, 70, 70));
-            painter.circle_stroke(chip, 8.0, Stroke::new(1.5_f32, Color32::WHITE));
-            painter.galley(pos2(left + 24.0, lay.bet.y - text.size().y / 2.0), text, Color32::WHITE);
+            let h = BET_SIZE.y * scale;
+            let pill = Rect::from_min_size(pos2(left - 4.0, lay.bet.y - h / 2.0), vec2(w + 10.0, h));
+            painter.rect_filled(pill, h / 2.0, Color32::from_black_alpha(110));
+            let chip = pos2(left + r + 1.0, lay.bet.y);
+            painter.circle_filled(chip, r, Color32::from_rgb(220, 70, 70));
+            painter.circle_stroke(chip, r, Stroke::new(1.5_f32, Color32::WHITE));
+            painter.galley(
+                pos2(left + 2.0 * r + 6.0 * scale, lay.bet.y - text.size().y / 2.0),
+                text,
+                Color32::WHITE,
+            );
         }
         if seat == st.button {
-            painter.circle_filled(lay.dealer, 11.0, Color32::from_rgb(245, 245, 240));
-            painter.text(lay.dealer, Align2::CENTER_CENTER, "D", FontId::proportional(12.0), Color32::BLACK);
+            painter.circle_filled(lay.dealer, DEALER_SIZE.x / 2.0 * scale, Color32::from_rgb(245, 245, 240));
+            painter.text(lay.dealer, Align2::CENTER_CENTER, "D", font(13.0), Color32::BLACK);
         }
     }
 }
@@ -411,14 +436,14 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
 fn log_panel(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Hand #{}", hand.id)).strong().size(16.0).color(theme::ACCENT));
+        ui.label(RichText::new(format!("Hand #{}", hand.id)).strong().size(18.0).color(theme::ACCENT));
         let n = hand.state.num_players();
         ui.label(widgets::small_weak(if n == 2 { "Heads-up".to_string() } else { format!("{n}-handed") }));
     });
     ui.add_space(4.0);
     let cmd = solver_box(ui, hand);
     ui.add_space(6.0);
-    ui.label(RichText::new("Hand log").strong());
+    ui.label(RichText::new("Hand log").strong().size(16.0));
     ui.separator();
     let prefix = format!("Hand #{}: ", hand.id);
     egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
@@ -432,16 +457,16 @@ fn log_panel(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
                         .inner_margin(egui::Margin::symmetric(6, 3))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            Job::new(15.0).rich(&e.text, theme::GOLD).show(ui);
+                            Job::new(16.5).rich(&e.text, theme::GOLD).show(ui);
                         });
                 }
                 None => {
                     let text = e.text.strip_prefix(&prefix).unwrap_or(&e.text);
-                    Job::new(13.0).rich(text, theme::WEAK).show(ui);
+                    Job::new(14.5).rich(text, theme::WEAK).show(ui);
                 }
                 Some(s) => {
                     let color = if s == hand.hero { theme::ACCENT } else { theme::TEXT };
-                    Job::new(14.0).rich(&e.text, color).show(ui);
+                    Job::new(16.0).rich(&e.text, color).show(ui);
                 }
             }
         }
@@ -461,7 +486,11 @@ fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         if hand.hero_to_act() {
             if let Some(roll) = hand.current_roll().filter(|_| app.session.config.show_rng) {
-                widgets::pill(ui, format!("RNG {roll:02}"), Color32::BLACK, Color32::from_rgb(250, 225, 120))
+                let text = RichText::new(format!("RNG {roll:02}"))
+                    .size(widgets::BIG_TEXT)
+                    .color(Color32::BLACK)
+                    .strong();
+                widgets::pill_text(ui, text, Color32::from_rgb(250, 225, 120))
                     .on_hover_text("A random number 0-99 for mixing: with a 30% bet, bet on 0-29.");
                 ui.add_space(6.0);
             }
@@ -470,7 +499,7 @@ fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
             let keys = widgets::action_keys(&acts);
             for (i, &a) in acts.iter().enumerate() {
                 let label = trainer::fmt::action_label(a, &ctx);
-                if widgets::action_button(ui, &label, keys[i], theme::action_color(&acts, i), 110.0).clicked()
+                if widgets::action_button(ui, &label, keys[i], theme::action_color(&acts, i), 130.0).clicked()
                 {
                     act = Some(a);
                 }
@@ -484,37 +513,37 @@ fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
             if hand.state.street == Street::Preflop {
                 info.push_str(" · A = largest raise");
             }
-            ui.label(widgets::weak(info));
+            ui.label(widgets::weak(info).size(16.0));
         } else if hand.is_finished() {
             let net = hand.hero_net().unwrap_or(0);
             let text =
                 if net >= 0 { format!("You won {}", bb(net)) } else { format!("You lost {}", bb(-net)) };
-            ui.label(RichText::new(text).size(20.0).strong().color(theme::net_color(net)));
+            ui.label(RichText::new(text).size(22.0).strong().color(theme::net_color(net)));
             ui.add_space(16.0);
-            let next = ui.add(
-                egui::Button::new(RichText::new("Next hand  [N]").strong().color(Color32::BLACK))
-                    .fill(theme::ACCENT)
-                    .min_size(vec2(140.0, 36.0)),
-            );
-            if next.clicked() {
+            let next = RichText::new("Next hand  [N]").strong().color(Color32::BLACK);
+            if ui.add(widgets::big_button(next, Some(theme::ACCENT), 160.0)).clicked() {
                 cmd = Some('n');
             }
             let has_review = hand.review().is_some();
-            let review = ui
-                .add_enabled(has_review, egui::Button::new("Solver review  [R]").min_size(vec2(150.0, 36.0)));
+            let review = ui.add_enabled(
+                has_review,
+                widgets::big_button(RichText::new("Solver review  [R]"), None, 170.0),
+            );
             if review.on_disabled_hover_text("The hand ended before the flop: nothing to review.").clicked() {
                 cmd = Some('r');
             }
-            if ui.add(egui::Button::new("History  [H]").min_size(vec2(110.0, 36.0))).clicked() {
+            if ui.add(widgets::big_button(RichText::new("History  [H]"), None, 120.0)).clicked() {
                 cmd = Some('h');
             }
-            if ui.add(egui::Button::new("Settings  [S]").min_size(vec2(110.0, 36.0))).clicked() {
+            if ui.add(widgets::big_button(RichText::new("Settings  [S]"), None, 120.0)).clicked() {
                 cmd = Some('s');
             }
         } else {
             let who = hand.state.to_act.map(|s| hand.state.position_name(s)).unwrap_or("Dealer");
+            // As tall as the buttons, so the table doesn't jump.
+            ui.allocate_exact_size(vec2(0.0, widgets::BIG_BUTTON), egui::Sense::hover());
             ui.spinner();
-            ui.label(widgets::weak(format!("{who} is thinking…")));
+            ui.label(widgets::weak(format!("{who} is thinking…")).size(16.0));
         }
     });
     if let Some(a) = act {

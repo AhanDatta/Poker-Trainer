@@ -629,11 +629,14 @@ the turn and flop benchmarks.
   * GUI helpers: bet-size text round-trips, action keys are unique, raise
     colors keep their order, grid clicks land on the cell drawn there (at
     any aspect ratio), the grid fits its space, random cards avoid dead
-    ones, and the range editor's text parses back;
+    ones, the grid's cell text fits its cell at any size, and the range
+    editor's text parses back;
   * GUI layout and text: at any window size from the minimum up and 2–9
     players, the table's seats, hole cards, bets and dealer button never
     overlap each other or the board, and each bet sits on the felt nearest
-    its own seat; card names in the hand log become colored cards and
+    its own seat; the felt fills most of the room it gets and a bigger
+    window never gets a smaller table or smaller seats; the side panels
+    leave the middle most of the window; card names in the hand log become colored cards and
     nothing else changes; EV colors follow EV (above the range's average is
     green, below is red); *Next mistake* visits each mistake once, worst
     first; thin ranges scale so the fullest hand fills its cell, keeping
@@ -670,10 +673,15 @@ the turn and flop benchmarks.
   graded decision once, worst first, and **M** and its entries jump to the
   right decision; the history's filters (mistakes only, by position) list
   the right hands and a row click opens its review; the score screen shows
-  the session's grade counts and says when there isn't enough data yet.
+  the session's grade counts and says when there isn't enough data yet. On
+  a laptop screen (1280×690 points: 1920×1080 at 150% scaling) the action
+  buttons are full size, and the review's grid is tall, with everything
+  under it on screen, its title clear of the *Explore* button, and the same
+  size for your decisions and the opponent's.
 * **Screenshots:** `cargo run --release -p poker-trainer --example
-  screenshots -- OUT_DIR [players] [seed]` plays a scripted hand and saves a
-  PNG of each screen (on a headless Linux box, run it under `xvfb-run`).
+  screenshots -- OUT_DIR [players] [seed] [width] [height]` plays a scripted
+  hand and saves a PNG of each screen; the window size is in points
+  (default 1440×900). On a headless Linux box, run it under `xvfb-run`.
 * **Debug-build sentinels.** The engine re-checks its invariants after every
   action. The solver checks strategies, reach and values for validity at
   every node. They're free in release builds.
