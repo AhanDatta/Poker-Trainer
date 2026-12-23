@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use poker_trainer::{charts_cmd, selfplay, App};
+use poker_trainer::{charts_cmd, export_cmd, selfplay, solve_preflop_cmd, App};
 use std::path::Path;
 use trainer::{Session, TrainerConfig};
 
@@ -59,6 +59,56 @@ enum Cmd {
         #[arg(short, long, default_value = "charts.txt")]
         out: String,
     },
+    /// Write saved sessions as CSV: one row per hand (poker-trainer-hands.csv),
+    /// one per solver-graded decision (poker-trainer-decisions.csv) and one
+    /// per preflop decision (poker-trainer-preflop.csv); and print bb/100 by
+    /// format.
+    Export {
+        /// Output directory (an earlier export in it is replaced).
+        #[arg(short, long, default_value = ".")]
+        out: String,
+        /// Only this saved session (its directory name).
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Solve the preflop game with the preflop model (equity realization
+    /// instead of postflop solving) and write a chart file (set it as
+    /// charts_hu / charts_6max / charts_9max in the config to use it).
+    SolvePreflop {
+        /// Table size, 2 to 9.
+        #[arg(long, default_value_t = 9)]
+        players: usize,
+        /// Every player's stack, in big blinds.
+        #[arg(long, default_value_t = 100.0)]
+        stack: f64,
+        /// Rake, in percent of pots that see a flop.
+        #[arg(long, default_value_t = 5.0)]
+        rake: f64,
+        /// Most rake per hand, in big blinds.
+        #[arg(long, default_value_t = 3.0)]
+        rake_cap: f64,
+        /// Millions of deals to solve with (more is closer to the equilibrium).
+        #[arg(long, default_value_t = 400.0)]
+        deals: f64,
+        /// Worker threads (0 = every core).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Most players who may cold-call one raise (the big blind, and
+        /// players who already acted, always may). More makes the tree much
+        /// bigger: 9-max with 2 is about 1.2 million decisions.
+        #[arg(long, default_value_t = 1)]
+        cold_callers: usize,
+        /// Open limps: "sb" (the small blind may limp when everyone folded to
+        /// it) or "never". Default: sb heads-up, never at larger tables.
+        #[arg(long)]
+        limp: Option<String>,
+        /// Realization factors file (default: the built-in measured factors).
+        #[arg(long)]
+        factors: Option<String>,
+        /// Output chart file (default: charts_<players>max.txt).
+        #[arg(short, long)]
+        out: Option<String>,
+    },
     /// Headless: play hands with a scripted hero and print the solver review
     /// (useful to check performance on your machine).
     Selfplay {
@@ -99,6 +149,37 @@ fn main() -> Result<()> {
         }
         Some(Cmd::ImportCharts { dir, format, players, allin_bb, out }) => {
             charts_cmd::import(dir, format, *players, *allin_bb, out)
+        }
+        Some(Cmd::Export { out, session }) => {
+            let (cfg, _) = load_config(&cli)?;
+            export_cmd::run(&cfg, out, session.as_deref())
+        }
+        Some(Cmd::SolvePreflop {
+            players,
+            stack,
+            rake,
+            rake_cap,
+            deals,
+            threads,
+            cold_callers,
+            limp,
+            factors,
+            out,
+        }) => {
+            let out = out.clone().unwrap_or_else(|| format!("charts_{players}max.txt"));
+            solve_preflop_cmd::run(&solve_preflop_cmd::Settings {
+                players: *players,
+                stack_bb: *stack,
+                rake_pct: *rake,
+                rake_cap_bb: *rake_cap,
+                million_deals: *deals,
+                threads: *threads,
+                seed: cli.seed.unwrap_or(1),
+                cold_callers: *cold_callers,
+                limp: limp.as_deref(),
+                factors: factors.as_deref(),
+                out: &out,
+            })
         }
         Some(Cmd::Selfplay { hands, style }) => {
             let (mut cfg, _) = load_config(&cli)?;

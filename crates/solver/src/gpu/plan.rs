@@ -9,88 +9,36 @@
 
 use super::{invalid, GpuError};
 use crate::cfr::Ctx;
-use crate::hands::{HandSet, StrengthTable};
 use crate::tree::{Edge, Kind};
 use std::ops::Range;
 
 mod schedule;
 pub(crate) use schedule::{scratch_bytes, Scratch, Segment};
-
-/// "No index" marker, shared with the kernels (`solver::kNone`).
-pub(crate) const NONE: u32 = u32::MAX;
+pub(crate) use super::shared::*;
+pub(crate) use super::tables::Tables;
 
 /// `Plan::actor` of a chance node (decision nodes hold the player, 0 or 1).
 pub(crate) const CHANCE: u32 = 2;
 
-/// Cards in the deck.
-pub(crate) const CARDS: usize = 52;
-
-/// Largest normalized payoff and range weight the plan accepts: with at most
-/// 1326 hands, every product the terminal kernels form stays below 1e22,
-/// far inside f32's (and so double-single's) range of 3.4e38.
-pub(crate) const MAX_PAYOFF: f64 = 1e12;
-pub(crate) const MAX_WEIGHT: f32 = 1e6;
-
 /// Suit pairs (`iso::PAIRS`), the rows of a permutation table.
 pub(crate) const SUIT_PAIRS: usize = 6;
 
-/// Most actions per decision node (the 16-bit kernels track alive children
-/// in a 32-bit mask; `kMaxActions` in traverse_compressed.cu).
-pub(crate) const MAX_ACTIONS: u32 = 32;
-
-/// Discriminants of the kernels' `enum class Mode`.
-pub(crate) const MODE_CFR: u32 = 0;
-pub(crate) const MODE_BEST_RESPONSE: u32 = 1;
-pub(crate) const MODE_AVERAGE: u32 = 2;
-
-/// Dynamic shared memory the showdown kernel may use without an opt-in
-/// (48 KiB minus a margin for its static CUB storage).
-pub(crate) const SHOWDOWN_SHARED_LIMIT: u32 = 44 * 1024;
-
-/// Bytes of dynamic shared memory the showdown kernel needs for opponent
-/// lists of up to `max_opp` hands: two f64 prefix arrays and the f32 weights.
-pub(crate) fn showdown_shared_bytes(max_opp: u32) -> u64 {
-    (3 * u64::from(max_opp) + 1 + CARDS as u64) * 8 + u64::from(max_opp) * 4
-}
 
 /// One tree level: ranges into the opponent-node, own-node and chance-node
-/// lists.
+/// lists. The level's first `opp_sum_count` opponent nodes get their value
+/// row from `opponent_sum`; the rest are fused into their parents (see
+/// [`PlayerPlan::fused`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LevelRange {
     pub opp_start: u32,
     pub opp_count: u32,
+    pub opp_sum_count: u32,
     pub own_start: u32,
     pub own_count: u32,
     pub chance_start: u32,
     pub chance_count: u32,
 }
 
-/// Showdown lookup for one traverser, for every board (strength table)
-/// concatenated. For table `t`:
-/// * `opp_order[opp_off[t]..][..opp_len[t]]`: the opponent's hands sorted
-///   by strength, weakest first;
-/// * `card_off[t * 53..][..53]`: for each card, the range (relative to
-///   `card_base[t]`) of `card_pos` listing the positions (in the opponent
-///   order) of the opponent hands holding that card, ascending;
-/// * `ranges[t * hands + h]`: `lo | hi << 16` where opponent positions
-///   `[0, lo)` are weaker than the traverser's hand `h` and `[lo, hi)` tie
-///   with it; `NONE` if `h` conflicts with the board;
-/// * `ranks[t * hands + h]`: for each of `h`'s two cards (in `my_cards`
-///   order), how many entries of that card's list are below `lo` and below
-///   `hi`, packed `first_lo | first_hi << 8 | second_lo << 16 | second_hi << 24`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Tables {
-    pub opp_off: Vec<u32>,
-    pub opp_len: Vec<u32>,
-    pub opp_order: Vec<u32>,
-    pub card_base: Vec<u32>,
-    pub card_off: Vec<u32>,
-    pub card_pos: Vec<u32>,
-    pub ranges: Vec<u32>,
-    pub ranks: Vec<u32>,
-    /// Longest opponent list over the tables (sizes shared memory).
-    pub max_opp: u32,
-}
 
 /// Everything a traversal by one player needs.
 #[derive(Clone, Debug, Default)]
@@ -115,6 +63,11 @@ pub(crate) struct PlayerPlan {
     pub opp_nodes: Vec<u32>,
     pub own_nodes: Vec<u32>,
     pub chance_nodes: Vec<u32>,
+    /// Per node: 1 for an opponent node whose parent is one of the
+    /// traverser's own nodes. Its value row is never written: the parent's
+    /// update sums its children's rows instead (`ChildValues` in core.cuh),
+    /// which saves writing the row and reading it back. 0 elsewhere.
+    pub fused: Vec<u32>,
     pub folds: Vec<u32>,
     pub fold_payoff: Vec<f64>,
     pub showdowns: Vec<u32>,
@@ -216,48 +169,6 @@ struct NodeFields {
     actor: u32,
 }
 
-fn to_u32(x: usize, what: &str) -> Result<u32, GpuError> {
-    u32::try_from(x).map_err(|_| invalid(format!("{what} ({x}) exceeds the kernels' u32 indexing")))
-}
-
-fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<(), GpuError> {
-    if cond {
-        Ok(())
-    } else {
-        Err(GpuError::InvalidInput(msg()))
-    }
-}
-
-/// `v[i]`, or an error naming `what`.
-fn at<T: Copy>(v: &[T], i: usize, what: &str) -> Result<T, GpuError> {
-    v.get(i).copied().ok_or_else(|| invalid(format!("{what}[{i}] out of range")))
-}
-
-/// Player `p`'s half of a per-player pair.
-fn side<T>(pair: &[T; 2], p: usize) -> Result<&T, GpuError> {
-    pair.get(p).ok_or_else(|| invalid(format!("player {p} out of range")))
-}
-
-/// `c1 | c2 << 8`.
-pub(crate) fn pack_cards(c1: u8, c2: u8) -> u32 {
-    u32::from(c1) | u32::from(c2) << 8
-}
-
-fn unpack_cards(packed: u32) -> (usize, usize) {
-    ((packed & 0xFF) as usize, (packed >> 8 & 0xFF) as usize)
-}
-
-/// `off` is a 53-entry offset array starting at 0, non-decreasing and
-/// ending at `total`.
-fn check_offsets(off: &[u32], total: usize, what: &str) -> Result<(), GpuError> {
-    ensure(off.len() == CARDS + 1, || format!("{what}: {} offsets", off.len()))?;
-    ensure(off.first() == Some(&0) && off.windows(2).all(|w| w.first() <= w.get(1)), || {
-        format!("{what}: offsets out of order")
-    })?;
-    ensure(off.last().is_some_and(|&e| e as usize == total), || {
-        format!("{what}: offsets don't end at {total}")
-    })
-}
 
 impl Plan {
     /// Flattens the tree behind `ctx` as one segment.
@@ -319,14 +230,14 @@ impl Plan {
         plan.scalar = Self::scalar_terminals(ctx, &levels)?;
         plan.players = [PlayerPlan::build(ctx, &plan, 0)?, PlayerPlan::build(ctx, &plan, 1)?];
         // The schedule's device arrays have the same total length however
-        // the tree is split: per player a slot, a child slot and a list entry
-        // per node, 12 bytes per fold and 44 per showdown (an upper bound:
+        // the tree is split: per player a slot, a child slot, a fused flag
+        // and a list entry per node, 12 bytes per fold and 44 per showdown (an upper bound:
         // paired folds move into the showdown arrays); plus a row per node.
         let nodes = &ctx.tree.nodes;
         let folds = nodes.iter().filter(|n| matches!(n.kind, Kind::Fold(_))).count() as u64;
         let showdowns = nodes.iter().filter(|n| matches!(n.kind, Kind::Showdown)).count() as u64;
         let nn = u64::from(num_nodes);
-        let schedule_bytes = 2 * (12 * nn + 12 * folds + 44 * showdowns + 64) + 4 * nn;
+        let schedule_bytes = 2 * (16 * nn + 12 * folds + 44 * showdowns + 64) + 4 * nn;
         let seg = plan.segment(ctx, scratch, plan.device_bytes() + schedule_bytes)?;
         plan.segment_of = seg.segment_of;
         plan.num_segments = seg.num_segments;
@@ -400,6 +311,7 @@ impl Plan {
                 + b(&pp.opp_nodes)
                 + b(&pp.own_nodes)
                 + b(&pp.chance_nodes)
+                + b(&pp.fused)
                 + b(&pp.folds)
                 + b(&pp.fold_payoff)
                 + b(&pp.showdowns)
@@ -461,6 +373,19 @@ impl Plan {
         let node = self.node(i)?;
         let first = node.first_child as usize;
         Ok(first..first + node.actions as usize)
+    }
+
+    /// The same plan with no opponent node fused (every opponent node's row
+    /// written by `opponent_sum`), for comparing the two.
+    #[cfg(test)]
+    pub(crate) fn unfused(mut self) -> Plan {
+        for pp in &mut self.players {
+            pp.fused.iter_mut().for_each(|f| *f = 0);
+            for lv in &mut pp.levels {
+                lv.opp_sum_count = lv.opp_count;
+            }
+        }
+        self
     }
 
     /// Checks every invariant the kernels rely on.
@@ -625,79 +550,10 @@ impl Plan {
         check_offsets(&pp.opp_card_off, pp.opp_card_hands.len(), "opponent card lists")?;
         ensure(pp.opp_card_hands.iter().all(|&j| j < nq), || "opponent card list entry out of range".into())?;
 
-        self.validate_tables(pp)
-    }
-
-    fn validate_tables(&self, pp: &PlayerPlan) -> Result<(), GpuError> {
-        let t = &pp.tables;
-        let nt = self.num_tables as usize;
-        let n = pp.hands as usize;
-        ensure(t.opp_off.len() == nt && t.opp_len.len() == nt && t.card_base.len() == nt, || {
-            "table arrays".into()
-        })?;
-        ensure(t.card_off.len() == nt * (CARDS + 1), || "table card offsets".into())?;
-        ensure(t.ranges.len() == nt * n && t.ranks.len() == nt * n, || "table hand arrays".into())?;
-        let shared = showdown_shared_bytes(t.max_opp);
-        ensure(shared <= u64::from(SHOWDOWN_SHARED_LIMIT), || {
-            format!("showdown needs {shared} bytes of shared memory")
-        })?;
-        for k in 0..nt {
-            let off = at(&t.opp_off, k, "opp_off")? as usize;
-            let len = at(&t.opp_len, k, "opp_len")? as usize;
-            ensure(len <= t.max_opp as usize && len < 0xFFFF, || format!("table {k}: {len} opponent hands"))?;
-            let order = t
-                .opp_order
-                .get(off..off + len)
-                .ok_or_else(|| invalid(format!("table {k}: opponent list out of range")))?;
-            ensure(order.iter().all(|&j| j < pp.opp_hands), || {
-                format!("table {k}: opponent hand out of range")
-            })?;
-            let card_off = t
-                .card_off
-                .get(k * (CARDS + 1)..(k + 1) * (CARDS + 1))
-                .ok_or_else(|| invalid("table card offsets"))?;
-            check_offsets(card_off, 2 * len, "table card lists")?;
-            let base = at(&t.card_base, k, "card_base")? as usize;
-            let pos = t
-                .card_pos
-                .get(base..base + 2 * len)
-                .ok_or_else(|| invalid(format!("table {k}: card positions out of range")))?;
-            let segment = |c: usize| -> Result<&[u32], GpuError> {
-                let (b, e) =
-                    (at(card_off, c, "card offset")? as usize, at(card_off, c + 1, "card offset")? as usize);
-                pos.get(b..e).ok_or_else(|| invalid(format!("table {k}: card {c} list out of range")))
-            };
-            for c in 0..CARDS {
-                let seg = segment(c)?;
-                ensure(seg.len() <= 0xFF, || format!("table {k}: card {c} has {} hands", seg.len()))?;
-                ensure(seg.iter().all(|&j| (j as usize) < len), || {
-                    format!("table {k}: card position out of range")
-                })?;
-                ensure(seg.windows(2).all(|w| w.first() < w.get(1)), || {
-                    format!("table {k}: card {c} list not ascending")
-                })?;
-            }
-            for h in 0..n {
-                let packed = at(&t.ranges, k * n + h, "ranges")?;
-                if packed == NONE {
-                    continue;
-                }
-                let (lo, hi) = ((packed & 0xFFFF) as usize, (packed >> 16) as usize);
-                ensure(lo <= hi && hi <= len, || {
-                    format!("table {k}, hand {h}: strength range out of order")
-                })?;
-                let r = at(&t.ranks, k * n + h, "ranks")?;
-                let (c1, c2) = unpack_cards(at(&pp.my_cards, h, "my_cards")?);
-                let (len1, len2) = (segment(c1)?.len() as u32, segment(c2)?.len() as u32);
-                let (r1l, r1h, r2l, r2h) = (r & 0xFF, r >> 8 & 0xFF, r >> 16 & 0xFF, r >> 24);
-                ensure(r1l <= r1h && r1h <= len1 && r2l <= r2h && r2h <= len2, || {
-                    format!("table {k}, hand {h}: card ranks out of range")
-                })?;
-            }
-        }
-        Ok(())
+        pp.tables.validate(self.num_tables, &pp.my_cards, pp.opp_hands)
     }
 }
+
 
 impl PlayerPlan {
     /// Player `p`'s hand data and showdown tables; the schedule comes
@@ -740,61 +596,10 @@ impl PlayerPlan {
     }
 }
 
-impl Tables {
-    pub(crate) fn build(tables: &[StrengthTable], hs: &HandSet, p: usize) -> Result<Tables, GpuError> {
-        let o = p ^ 1;
-        let n = hs.len(p);
-        let mut t = Tables::default();
-        for table in tables {
-            let (mine, theirs) = (side(&table.lists, p)?, side(&table.lists, o)?);
-            let len = to_u32(theirs.len(), "table opponent list")?;
-            t.opp_off.push(to_u32(t.opp_order.len(), "table opponent lists")?);
-            t.opp_len.push(len);
-            t.max_opp = t.max_opp.max(len);
-            t.opp_order.extend(theirs.iter().map(|e| u32::from(e.idx)));
 
-            let mut per_card: Vec<Vec<u32>> = vec![Vec::new(); CARDS];
-            for (j, e) in theirs.iter().enumerate() {
-                let j = to_u32(j, "table position")?;
-                for c in [e.c1, e.c2] {
-                    per_card.get_mut(c as usize).ok_or_else(|| invalid("card out of range"))?.push(j);
-                }
-            }
-            t.card_base.push(to_u32(t.card_pos.len(), "table card positions")?);
-            let mut off = 0u32;
-            for list in &per_card {
-                t.card_off.push(off);
-                t.card_pos.extend_from_slice(list);
-                off += to_u32(list.len(), "card list")?;
-            }
-            t.card_off.push(off);
-
-            let base = t.ranges.len();
-            t.ranges.resize(base + n, NONE);
-            t.ranks.resize(base + n, 0);
-            let rank = |c: u8, k: usize| -> Result<u32, GpuError> {
-                let list = per_card.get(c as usize).ok_or_else(|| invalid("card out of range"))?;
-                to_u32(list.partition_point(|&j| (j as usize) < k), "card rank")
-            };
-            for e in mine {
-                let h = e.idx as usize;
-                let lo = theirs.partition_point(|x| x.strength < e.strength);
-                let hi = theirs.partition_point(|x| x.strength <= e.strength);
-                ensure(hi < 0xFFFF, || "opponent list too long".into())?;
-                let &(c1, c2) =
-                    side(&hs.cards, p)?.get(h).ok_or_else(|| invalid("table hand out of range"))?;
-                let ranks = [rank(c1, lo)?, rank(c1, hi)?, rank(c2, lo)?, rank(c2, hi)?];
-                ensure(ranks.iter().all(|&r| r <= 0xFF), || "card list longer than 255".into())?;
-                let (Some(range), Some(packed)) = (t.ranges.get_mut(base + h), t.ranks.get_mut(base + h))
-                else {
-                    return Err(invalid("table hand out of range"));
-                };
-                *range = lo as u32 | (hi as u32) << 16;
-                *packed = ranks[0] | ranks[1] << 8 | ranks[2] << 16 | ranks[3] << 24;
-            }
-        }
-        Ok(t)
-    }
+/// Player `p`'s half of a per-player pair.
+fn side<T>(pair: &[T; 2], p: usize) -> Result<&T, GpuError> {
+    pair.get(p).ok_or_else(|| invalid(format!("player {p} out of range")))
 }
 
 #[cfg(test)]

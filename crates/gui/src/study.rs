@@ -756,7 +756,7 @@ fn preflop(st: &mut StudyState, ctx: &egui::Context) {
             }
             ui.add_space(8.0);
             ui.label(widgets::small_weak(
-                "Preflop strategies come from the charts (heads-up and 6-max: solver output; other spots: position-aware rules).",
+                "Preflop strategies come from the charts (heads-up and 6-max: solver output; 9-max: a preflop model; other spots: position-aware rules).",
             ));
         });
     });
@@ -1038,8 +1038,10 @@ fn postflop(st: &mut StudyState, ctx: &egui::Context) {
                 let what =
                     if view.as_ref().is_some_and(|v| v.multiway) { "convergence" } else { "exploitability" };
                 ui.label(widgets::small_weak(format!(
-                    "{} solve {what}: {:.2}% of the pot",
-                    status.label, status.exploitability_pct
+                    "{} solved on {} · {what} {:.2}% of the pot",
+                    status.label,
+                    status.solver.describe(),
+                    status.exploitability_pct
                 )));
             }
             for n in &notes {

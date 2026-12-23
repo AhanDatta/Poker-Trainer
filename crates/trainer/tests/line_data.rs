@@ -195,7 +195,7 @@ fn heads_up_line_data_saves_and_loads() {
 fn three_way_line_data() {
     let mut cfg = quick_config(21, 6);
     cfg.opponent = "Calling Station".into();
-    cfg.hero_position = trainer::HeroPosition::Bb;
+    cfg.hero_position = trainer::HeroPosition::seats(["BB"]).unwrap();
     let mut session = Session::new(cfg).unwrap();
     for _ in 0..60 {
         let hand = play(&mut session);

@@ -25,11 +25,11 @@
 //! current strategy (unweighted) at its own nodes, and a traversal skips the
 //! subtrees after the traverser folded: its payoff there is fixed.
 
-mod cfr;
-mod exact;
-mod hands;
+pub(crate) mod cfr;
+pub(crate) mod exact;
+pub(crate) mod hands;
 mod river;
-mod tree;
+pub(crate) mod tree;
 
 use crate::cfr::{normalize_in_place, Discount, Mode};
 use crate::storage::{Storage, StorageMode};
@@ -191,9 +191,26 @@ pub struct MultiConfig {
     /// Exact card removal between the two opponents; off, their hands are
     /// treated as independent.
     pub exact_removal: bool,
+    /// Experimental, measured and rejected; not exposed in the trainer
+    /// (which always passes `false`). Sampled trees only: every chance
+    /// node, betting lines and all-in runouts alike, deals from one shared
+    /// sample (the same turns, and after each turn the same rivers), so the
+    /// tree has far fewer distinct boards (32 instead of 1,176 on an 8 × 4
+    /// flop). Rejected for accuracy: every line sees the same few turns, so
+    /// sampling errors stop averaging out, and on a small flop root values
+    /// ended about 2.5 times further from an every-card solve
+    /// (`cuda/README.md`, "Shared runout boards"). Off (the default), each
+    /// chance node samples its own cards.
+    pub share_runouts: bool,
     /// 16-bit compressed regrets and strategies (`Auto`: above 1 GB).
     pub storage: StorageMode,
     pub dcfr: DcfrParams,
+    /// Where solves run (`Backend::Gpu`/`Auto` borrow the GPU for each
+    /// solve at the default precision, as heads-up; `Auto` keeps river roots
+    /// on the CPU). Falls back to the CPU when the GPU can't be used or
+    /// fails; [`MultiSolver::gpu_error`] says why, [`MultiSolver::solved_on`]
+    /// where the last solve ran.
+    pub backend: crate::Backend,
 }
 
 /// DCFR scheme for three players: reach-weighted averages without restarts
@@ -205,7 +222,7 @@ pub fn multiway_dcfr() -> DcfrParams {
 }
 
 /// The two opponents of `p` (in seat order).
-pub(super) fn opponents(p: usize) -> (usize, usize) {
+pub(crate) fn opponents(p: usize) -> (usize, usize) {
     match p {
         0 => (1, 2),
         1 => (0, 2),
@@ -226,6 +243,13 @@ pub struct MultiSolver {
     iterations: u32,
     convergence: f64,
     batch_river: bool,
+    /// The GPU engine after a successful `use_gpu`.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<crate::gpu::MultiEngine>>,
+    /// Why the last solve abandoned the GPU, if it did.
+    gpu_error: Option<String>,
+    /// Where the last solve ran.
+    solved_on: crate::SolvedOn,
 }
 
 impl MultiSolver {
@@ -268,10 +292,14 @@ impl MultiSolver {
             iterations: 0,
             convergence: f64::INFINITY,
             batch_river: true,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+            gpu_error: None,
+            solved_on: crate::SolvedOn::Cpu,
         })
     }
 
-    fn ctx(&self) -> Ctx<'_> {
+    pub(crate) fn ctx(&self) -> Ctx<'_> {
         Ctx {
             tree: &self.tree,
             store: &self.store,
@@ -292,6 +320,8 @@ impl MultiSolver {
     #[doc(hidden)]
     pub fn set_batch_river(&mut self, on: bool) {
         self.batch_river = on;
+        // A GPU plan built for the other evaluator would be stale.
+        self.release_gpu();
     }
 
     fn root_values(&self, mode: Mode) -> [f64; N] {
@@ -337,13 +367,104 @@ impl MultiSolver {
 
     /// Like [`Self::solve`], but stops within one iteration once `cancel` is
     /// set (`on_progress` only runs at exploitability checks, which can be
-    /// many seconds apart on big trees).
+    /// many seconds apart on big trees). Runs on the GPU after a successful
+    /// [`Self::use_gpu`].
     pub fn solve_cancellable(
         &mut self,
         opts: &SolveOptions,
         cancel: &std::sync::atomic::AtomicBool,
         mut on_progress: impl FnMut(&Progress) -> bool,
     ) -> Progress {
+        let borrowed = self.borrow_gpu();
+        let progress = self.solve_on_current_backend(opts, cancel, &mut on_progress);
+        if borrowed {
+            self.release_gpu();
+        }
+        progress
+    }
+
+    /// Where the last solve ran.
+    pub fn solved_on(&self) -> crate::SolvedOn {
+        self.solved_on
+    }
+
+    /// Whether `config.backend` asks for the GPU for this tree.
+    fn wants_gpu(&self) -> bool {
+        match self.config.backend {
+            crate::Backend::Cpu => false,
+            crate::Backend::Gpu => true,
+            crate::Backend::Auto => self.config.root.street != holdem::Street::River,
+        }
+    }
+
+    /// Takes the GPU for one solve if `config.backend` asks for it and no
+    /// engine is in place yet; true if it did. A GPU that can't be used is
+    /// recorded in [`Self::gpu_error`] and the solve stays on the CPU.
+    fn borrow_gpu(&mut self) -> bool {
+        if !self.wants_gpu() {
+            return false;
+        }
+        #[cfg(feature = "gpu")]
+        {
+            if self.gpu.is_some() {
+                return false;
+            }
+            match self.use_gpu(crate::gpu::GpuPrecision::default()) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.gpu_error = Some(e.to_string());
+                    false
+                }
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            self.gpu_error = Some("this build has no GPU support (the solver's `gpu` feature)".into());
+            false
+        }
+    }
+
+    fn solve_on_current_backend(
+        &mut self,
+        opts: &SolveOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut impl FnMut(&Progress) -> bool,
+    ) -> Progress {
+        #[cfg(feature = "gpu")]
+        if self.gpu.is_some() {
+            let result = self
+                .run_solve(opts, cancel, on_progress, Self::gpu_iteration, Self::gpu_convergence)
+                .and_then(|p| self.download_from_gpu().map(|()| p));
+            match result {
+                Ok(p) => {
+                    if let Some(engine) = &self.gpu {
+                        self.solved_on = match engine.precision() {
+                            crate::gpu::GpuPrecision::Fast => crate::SolvedOn::GpuFast,
+                            crate::gpu::GpuPrecision::Exact => crate::SolvedOn::GpuExact,
+                        };
+                    }
+                    return p;
+                }
+                Err(e) => self.fall_back_to_cpu(e),
+            }
+        }
+        self.solved_on = crate::SolvedOn::Cpu;
+        match self.run_solve(opts, cancel, on_progress, Self::cpu_iteration, Self::cpu_convergence) {
+            Ok(p) => p,
+            Err(never) => match never {},
+        }
+    }
+
+    /// The solve loop for either backend: `iterate` runs one DCFR
+    /// iteration, `converge` measures the convergence at the checks.
+    fn run_solve<E>(
+        &mut self,
+        opts: &SolveOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut impl FnMut(&Progress) -> bool,
+        mut iterate: impl FnMut(&mut Self, Discount) -> Result<(), E>,
+        mut converge: impl FnMut(&mut Self) -> Result<f64, E>,
+    ) -> Result<Progress, E> {
         let pot = self.config.root.pot as f64;
         let check = opts.check_every.max(1);
         let target = opts.target_exploitability_pct * pot / 100.0;
@@ -359,7 +480,7 @@ impl MultiSolver {
         while self.iterations < opts.max_iterations {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 progress.finished = true;
-                return progress;
+                return Ok(progress);
             }
             self.iterations += 1;
             let mut d = Discount::new(self.iterations, &self.config.dcfr);
@@ -367,16 +488,10 @@ impl MultiSolver {
             // below half a quantization step round away): add unweighted
             // strategies there, as the heads-up solver does.
             d.reach_weighted &= !self.store.is_compressed();
-            let ctx = self.ctx();
-            for p in 0..N {
-                let (q, r) = opponents(p);
-                let mut out = vec![0f32; self.hands.len(p)];
-                let w = &self.hands.weights;
-                traverse(&ctx, 0, p, &w[q], &w[r], Mode::Cfr(d), false, &mut out);
-            }
+            iterate(self, d)?;
             let last = self.iterations >= opts.max_iterations;
             if self.iterations >= next_check || last {
-                self.convergence = self.convergence();
+                self.convergence = converge(self)?;
                 progress.iteration = self.iterations;
                 progress.exploitability = self.convergence;
                 progress.exploitability_pct = 100.0 * self.convergence / pot;
@@ -384,7 +499,7 @@ impl MultiSolver {
                 progress.finished = done;
                 if !on_progress(&progress) || done {
                     progress.finished = true;
-                    return progress;
+                    return Ok(progress);
                 }
                 let (t, e) = (self.iterations, self.convergence);
                 next_check = t + crate::next_check_gap(last_check, (t, e), target, check);
@@ -392,7 +507,122 @@ impl MultiSolver {
             }
         }
         progress.finished = true;
-        progress
+        Ok(progress)
+    }
+
+    /// One DCFR iteration on the CPU: players 0, 1 and 2 in turn.
+    fn cpu_iteration(&mut self, d: Discount) -> Result<(), std::convert::Infallible> {
+        let ctx = self.ctx();
+        for p in 0..N {
+            let (q, r) = opponents(p);
+            let mut out = vec![0f32; self.hands.len(p)];
+            let w = &self.hands.weights;
+            traverse(&ctx, 0, p, &w[q], &w[r], Mode::Cfr(d), false, &mut out);
+        }
+        Ok(())
+    }
+
+    fn cpu_convergence(&mut self) -> Result<f64, std::convert::Infallible> {
+        Ok(self.convergence())
+    }
+
+    /// Moves solves to the GPU until [`Self::release_gpu`] (experimental;
+    /// either terminal model, f32 or 16-bit storage). With
+    /// `GpuPrecision::Exact`, bit-identical to the CPU; `Fast` sums the
+    /// leaves in double-single (each value within one f32 rounding of the
+    /// CPU's). Results are copied back when `solve`
+    /// returns, after which `query` and the other read methods work as
+    /// usual. If the GPU fails during a solve, the solver discards the GPU
+    /// state, restarts the solve from scratch on the CPU, and
+    /// [`Self::gpu_error`] says what happened.
+    #[cfg(feature = "gpu")]
+    pub fn use_gpu(&mut self, precision: crate::gpu::GpuPrecision) -> Result<(), crate::gpu::GpuError> {
+        let device = crate::gpu::Gpu::new()?;
+        let budget = crate::gpu::MultiEngine::scratch_budget(&device, &self.store.gpu_view())?;
+        self.use_gpu_with(device, precision, crate::gpu::Scratch::Budget(budget))
+    }
+
+    /// [`Self::use_gpu`] with the tree split as `scratch` says (trees too
+    /// big for the device's memory run in groups of subtrees).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn use_gpu_with(
+        &mut self,
+        device: crate::gpu::Gpu,
+        precision: crate::gpu::GpuPrecision,
+        scratch: crate::gpu::Scratch,
+    ) -> Result<(), crate::gpu::GpuError> {
+        let fixed = crate::gpu::MultiEngine::fixed_bytes();
+        let plan = crate::gpu::MultiPlan::build_with(&self.ctx(), scratch, fixed)?;
+        let engine = crate::gpu::MultiEngine::new(device, plan, self.store.gpu_view(), precision)?;
+        self.gpu = Some(Box::new(engine));
+        self.gpu_error = None;
+        Ok(())
+    }
+
+    /// Whether solves currently run on the GPU (after [`Self::use_gpu`]).
+    pub fn uses_gpu(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu.is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    /// Why the last solve abandoned the GPU, if it did.
+    pub fn gpu_error(&self) -> Option<&str> {
+        self.gpu_error.as_deref()
+    }
+
+    /// Frees the GPU (its memory and context). Regrets and strategy sums are
+    /// on the host after every solve, so nothing is lost.
+    pub fn release_gpu(&mut self) {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu = None;
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_engine(&mut self) -> Result<&mut crate::gpu::MultiEngine, crate::gpu::GpuError> {
+        self.gpu.as_deref_mut().ok_or_else(|| crate::gpu::GpuError::InvalidInput("no GPU engine".into()))
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_iteration(&mut self, d: Discount) -> Result<(), crate::gpu::GpuError> {
+        self.gpu_engine()?.cfr_iteration(d)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_convergence(&mut self) -> Result<f64, crate::gpu::GpuError> {
+        self.gpu_engine()?.convergence()
+    }
+
+    /// Copies the GPU's regrets and strategy sums into host storage.
+    #[cfg(feature = "gpu")]
+    fn download_from_gpu(&mut self) -> Result<(), crate::gpu::GpuError> {
+        let Some(engine) = &self.gpu else { return Ok(()) };
+        engine.download(self.store.gpu_view())
+    }
+
+    /// After a GPU failure: drops the GPU state and resets the solve, so it
+    /// restarts on the CPU from a clean slate.
+    #[cfg(feature = "gpu")]
+    fn fall_back_to_cpu(&mut self, e: crate::gpu::GpuError) {
+        self.gpu = None;
+        self.gpu_error = Some(e.to_string());
+        self.store =
+            Storage::new(self.tree.storage_len as usize, self.tree.num_player_nodes as usize, self.store.is_compressed());
+        self.iterations = 0;
+        self.convergence = f64::INFINITY;
+    }
+
+    /// The regret/strategy storage (tests compare it with the GPU's).
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn store_mut(&mut self) -> &mut Storage {
+        &mut self.store
     }
 
     /// Average strategy of a player node (action-major).
@@ -535,6 +765,8 @@ impl MultiSolver {
     /// independent opponents) for later solving and evaluation; used to
     /// measure how a strategy found with one model fares under the other.
     pub fn set_exact_removal(&mut self, on: bool) {
+        // A GPU plan holds the other model's payoffs.
+        self.release_gpu();
         self.config.exact_removal = on;
         self.norm = norms(&self.hands, on);
     }
@@ -553,6 +785,13 @@ impl MultiSolver {
     /// Number of tree nodes.
     pub fn num_nodes(&self) -> usize {
         self.tree.nodes.len()
+    }
+
+    /// Number of distinct boards (showdown strength tables) in the tree
+    /// (diagnostics).
+    #[doc(hidden)]
+    pub fn num_boards(&self) -> usize {
+        self.tree.boards.len()
     }
 
     /// Showdown terminals reached by betting vs. by an all-in runout
@@ -581,18 +820,18 @@ fn too_large(config: &MultiConfig, needed: u64) -> SolverError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{BettingState, SolveConfig, Solver};
     use holdem::card::parse_cards;
     use holdem::{Range, StreetSizes};
 
-    fn menu() -> PostflopMenu {
+    pub(crate) fn menu() -> PostflopMenu {
         let s = StreetSizes::new(&["66%"], &["3x"]);
         PostflopMenu { flop: s.clone(), turn: s.clone(), river: s, max_raises: 2, ..PostflopMenu::default() }
     }
 
-    fn config(board: &str, ranges: [&str; N], folded: [bool; N]) -> MultiConfig {
+    pub(crate) fn config(board: &str, ranges: [&str; N], folded: [bool; N]) -> MultiConfig {
         let board = parse_cards(board).unwrap();
         let street = Street::from_board_len(board.len());
         MultiConfig {
@@ -609,8 +848,10 @@ mod tests {
             rake_rate: 0.0,
             rake_cap: 0.0,
             exact_removal: false,
+            share_runouts: false,
             storage: StorageMode::F32,
             dcfr: multiway_dcfr(),
+            backend: crate::Backend::Cpu,
         }
     }
 
@@ -833,6 +1074,28 @@ mod tests {
         }
     }
 
+    /// Without GPU support a GPU backend solves on the CPU (bit for bit)
+    /// and says why.
+    #[cfg(not(feature = "gpu"))]
+    #[test]
+    fn gpu_backend_without_gpu_support_solves_on_the_cpu() {
+        let cfg = config("Jh8d4c2s", RANGES_FOR_BACKEND, [false; N]);
+        let opts = SolveOptions { max_iterations: 4, target_exploitability_pct: 0.0, check_every: 2 };
+        let mut cpu = MultiSolver::new(cfg.clone()).unwrap();
+        let pc = cpu.solve(&opts, |_| true);
+        for backend in [crate::Backend::Gpu, crate::Backend::Auto] {
+            let mut m = MultiSolver::new(MultiConfig { backend, ..cfg.clone() }).unwrap();
+            let p = m.solve(&opts, |_| true);
+            assert_eq!(pc.exploitability.to_bits(), p.exploitability.to_bits(), "{backend:?}");
+            assert!(!m.uses_gpu());
+            assert_eq!(m.solved_on(), crate::SolvedOn::Cpu);
+            assert!(m.gpu_error().is_some_and(|e| e.contains("gpu")), "{backend:?}: {:?}", m.gpu_error());
+        }
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    const RANGES_FOR_BACKEND: [&str; N] = ["JJ, 88, AJ, KJ", "AA, KK, AJ, QJ", "TT, 99, KJ, QJ"];
+
     /// With exact card removal between opponents (and no rake) the game is
     /// exactly zero-sum, for any strategies.
     #[test]
@@ -901,8 +1164,10 @@ mod size_tests {
                 rake_rate: 0.0,
                 rake_cap: 0.0,
                 exact_removal: false,
+                share_runouts: false,
                 storage: StorageMode::Auto,
                 dcfr: multiway_dcfr(),
+                backend: crate::Backend::Cpu,
             };
             let t = Instant::now();
             let mut m = MultiSolver::new(cfg).unwrap();

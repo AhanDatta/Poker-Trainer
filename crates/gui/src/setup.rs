@@ -131,7 +131,7 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
         SetupItem::Mode => match app.mode {
             Mode::Play => s(
                 "Play hands",
-                "Play against the AI; after each hand the solver grades your postflop decisions.",
+                "Play against the AI; after each hand the charts grade your preflop decisions and the solver the postflop ones.",
             ),
             Mode::Study => {
                 s("Solver study", "Browse the preflop charts and the solver's postflop strategy in any spot.")
@@ -140,7 +140,7 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
         SetupItem::Table => match cfg.players {
             2 => s("Heads-up", "Two players; preflop from the heads-up solver charts."),
             6 => s("6-max", "Six players; preflop from the 6-max solver charts."),
-            9 => s("9-max", "Full ring; preflop uses position-aware rules (no 9-max solver charts)."),
+            9 => s("9-max", "Full ring; preflop from the 9-max model charts (approximate, no solver set exists)."),
             n => (format!("{n} players"), String::new()),
         },
         SetupItem::Opponent => match current_opponent(app) {
@@ -172,13 +172,18 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
                 None => (label, String::new()),
             }
         }
-        SetupItem::Position => match (cfg.hero_position, cfg.players) {
+        SetupItem::Position => match (&cfg.hero_position, cfg.players) {
             (HeroPosition::Alternate, 2) => s("Alternate", "Alternate between SB (button) and BB."),
             (HeroPosition::Alternate, _) => s("Rotate", "The button moves every hand."),
             (HeroPosition::Random, _) => s("Random", "A random seat every hand."),
-            (HeroPosition::Sb, 2) => s("Always SB", "Always the small blind (the button heads-up)."),
-            (HeroPosition::Sb, _) => s("Always SB", "Always the small blind."),
-            (HeroPosition::Bb, _) => s("Always BB", "Always the big blind."),
+            (HeroPosition::Seats(seats), _) if seats.len() == 1 => (
+                format!("Only {}", seats[0]),
+                format!("You always play the {}; the other players keep their seats around you.", seats[0]),
+            ),
+            (HeroPosition::Seats(seats), _) => (
+                format!("Only {}", seats.join(", ")),
+                "You play only the ticked positions, in rotation order (the button skips the others).".into(),
+            ),
         },
         SetupItem::Stack => (
             format!("{}bb", cfg.stack_bb),
@@ -219,7 +224,7 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
             SolverBackend::Auto => s(
                 "Auto",
                 if solver::GPU_SUPPORT {
-                    "Heads-up turn and flop solves run on the NVIDIA GPU when one is free (several times faster), otherwise on the CPU."
+                    "Turn and flop solves (heads-up and 3-way) run on the NVIDIA GPU when one is free (several times faster), otherwise on the CPU."
                 } else {
                     "This build has no GPU support (build with --features gpu), so solves run on the CPU."
                 },
@@ -227,7 +232,7 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
             SolverBackend::Gpu => s(
                 "GPU",
                 if solver::GPU_SUPPORT {
-                    "Heads-up solves run on the NVIDIA GPU; if it can't be used, on the CPU (with a note)."
+                    "Solves (heads-up and 3-way) run on the NVIDIA GPU; if it can't be used, on the CPU (with a note)."
                 } else {
                     "This build has no GPU support (build with --features gpu), so solves run on the CPU."
                 },
@@ -328,10 +333,14 @@ pub fn groups(app: &App) -> Vec<(&'static str, Vec<SetupItem>)> {
 }
 
 fn set_players(app: &mut App, n: usize) {
+    let before = app.session.config.hero_position.clone();
     if let Err(e) = app.session.set_players(n) {
         app.flash(e);
-    } else if n > 6 && app.session.config.charts_for(n).is_none() {
-        app.flash("9-max uses position-aware preflop rules (there are no 9-max solver charts).");
+    } else if app.session.config.hero_position != before {
+        app.flash(match app.session.config.hero_position {
+            HeroPosition::Seats(_) => "Positions this table doesn't have were unticked.",
+            _ => "This table has none of your chosen positions, so you rotate.",
+        });
     }
 }
 
@@ -355,6 +364,30 @@ fn combo(
             }
         });
     (r.response, chosen)
+}
+
+/// A checkbox per position of the table (with chosen positions).
+fn position_boxes(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
+    let players = app.session.config.players;
+    let mut clicked = None;
+    let r = ui
+        .horizontal_wrapped(|ui| {
+            for name in holdem::game::positions(players) {
+                let mut on = holdem::game::position_offset(players, name)
+                    .is_some_and(|o| app.session.config.hero_position.allows(players, o));
+                if ui.checkbox(&mut on, name).clicked() {
+                    clicked = Some(name);
+                }
+            }
+        })
+        .response;
+    if let Some(name) = clicked {
+        match app.session.config.hero_position.toggled(players, name) {
+            Ok(p) => app.session.config.hero_position = p,
+            Err(e) => app.flash(e),
+        }
+    }
+    r
 }
 
 /// The control for one row; returns its response (for focus tracking).
@@ -428,19 +461,32 @@ fn control(app: &mut App, ui: &mut egui::Ui, item: SetupItem) -> egui::Response 
             r
         }
         SetupItem::Position => {
-            let all = [HeroPosition::Alternate, HeroPosition::Random, HeroPosition::Sb, HeroPosition::Bb];
-            let cur = all.iter().position(|&p| p == app.session.config.hero_position).unwrap_or(0);
             let hu = app.session.config.players == 2;
-            let opts: Vec<String> =
-                [if hu { "Alternate" } else { "Rotate" }, "Random", "Always SB", "Always BB"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-            let (r, ch) = combo(ui, "position", cur, &opts, W);
-            if let Some(i) = ch {
-                app.session.config.hero_position = all[i];
-            }
-            r
+            let cur = match app.session.config.hero_position {
+                HeroPosition::Alternate => 0,
+                HeroPosition::Random => 1,
+                HeroPosition::Seats(_) => 2,
+            };
+            let opts: Vec<String> = [if hu { "Alternate" } else { "Rotate" }, "Random", "Chosen positions"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            ui.vertical(|ui| {
+                let (mut r, ch) = combo(ui, "position", cur, &opts, W);
+                if let Some(i) = ch {
+                    app.session.config.hero_position = match i {
+                        0 => HeroPosition::Alternate,
+                        1 => HeroPosition::Random,
+                        // Starts from the button: the position most worth drilling.
+                        _ => HeroPosition::seats([if hu { "SB" } else { "BTN" }]).expect("a table position"),
+                    };
+                }
+                if matches!(app.session.config.hero_position, HeroPosition::Seats(_)) {
+                    r = r.union(position_boxes(app, ui));
+                }
+                r
+            })
+            .inner
         }
         SetupItem::Stack => {
             let mut v = app.session.config.stack_bb;
@@ -625,7 +671,7 @@ fn mode_cards(app: &mut App, ui: &mut egui::Ui) {
             (
                 Mode::Play,
                 "♣  Play hands",
-                "Play against AI opponents; the solver reviews every postflop spot.",
+                "Play against AI opponents; charts and solver review your decisions.",
             ),
             (
                 Mode::Study,
@@ -642,9 +688,13 @@ fn mode_cards(app: &mut App, ui: &mut egui::Ui) {
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_width(300.0);
-                    ui.label(RichText::new(title).size(17.0).strong());
-                    ui.label(widgets::weak(text));
+                    // Stacked: side by side, the texts push the Play button
+                    // off a laptop-size window.
+                    ui.vertical(|ui| {
+                        ui.set_width(300.0);
+                        ui.label(RichText::new(title).size(17.0).strong());
+                        ui.label(widgets::weak(text));
+                    });
                 })
                 .response
                 .interact(egui::Sense::click());
@@ -711,10 +761,10 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
     widgets::section(ui, "How it works", |ui| match app.mode {
         Mode::Play => {
             ui.label(
-                "Play NLHE hands (heads-up, 6-max or 9-max) from preflop to the river against AI opponents with different styles. After each hand, open the solver review to see what the solver would do in every postflop spot of the hand — yours and your opponents' — with the mix and EV of every combo.",
+                "Play NLHE hands (heads-up, 6-max or 9-max) from preflop to the river against AI opponents with different styles. After each hand, open the review: it grades your preflop decisions against the charts, and shows what the solver would do in every postflop spot of the hand — yours and your opponents' — with the mix and EV of every combo.",
             );
             ui.label(widgets::weak(
-                "Preflop decisions are not graded; the charts set the AIs' play and the starting ranges. Hover a setting to see what it does.",
+                "Preflop grades say how often the charts play your action with your hand; charts have no EVs. Hover a setting to see what it does.",
             ));
         }
         Mode::Study => {

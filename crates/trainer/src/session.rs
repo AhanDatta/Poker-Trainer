@@ -60,6 +60,10 @@ pub struct Stats {
     /// Sum of EV losses in % of pot.
     pub total_loss_pct: f64,
     pub reviews_pending: usize,
+    /// Preflop decisions graded against the charts (counted apart: their
+    /// grades are chart frequencies, not EV lost).
+    pub preflop_decisions: usize,
+    pub preflop_verdicts: BTreeMap<Verdict, usize>,
 }
 
 impl Stats {
@@ -67,6 +71,10 @@ impl Stats {
     fn add_hand(&mut self, h: &LiveHand) {
         self.hands += 1;
         self.net_chips += h.hero_net().unwrap_or(0);
+        for v in h.preflop_grades().iter().filter_map(|g| g.verdict) {
+            self.preflop_decisions += 1;
+            *self.preflop_verdicts.entry(v).or_default() += 1;
+        }
         if let Some(r) = h.review() {
             r.with_status(|st| self.add_review(st));
         }
@@ -97,6 +105,10 @@ impl Stats {
         }
         self.total_loss_pct += o.total_loss_pct;
         self.reviews_pending += o.reviews_pending;
+        self.preflop_decisions += o.preflop_decisions;
+        for (v, n) in &o.preflop_verdicts {
+            *self.preflop_verdicts.entry(*v).or_default() += n;
+        }
     }
 
     pub fn avg_loss_pct(&self) -> f64 {
@@ -116,9 +128,18 @@ impl Stats {
             + self.verdicts.get(&Verdict::Good).copied().unwrap_or(0);
         good as f64 / self.decisions as f64
     }
+
+    /// Share of preflop decisions graded Best or Good.
+    pub fn preflop_accuracy(&self) -> f64 {
+        if self.preflop_decisions == 0 {
+            return 0.0;
+        }
+        let good = self.preflop_verdicts.get(&Verdict::Best).copied().unwrap_or(0)
+            + self.preflop_verdicts.get(&Verdict::Good).copied().unwrap_or(0);
+        good as f64 / self.preflop_decisions as f64
+    }
 }
 
-/// Charts for the configured table size (file or built-in).
 /// Built-in charts for the table size, overlaid with the configured chart
 /// file (whose spots take precedence) if there is one.
 fn load_charts(config: &TrainerConfig) -> Result<ChartSet, String> {
@@ -130,6 +151,13 @@ fn load_charts(config: &TrainerConfig) -> Result<ChartSet, String> {
         }
         None => builtin,
     })
+}
+
+/// The charts a session with `config` plays by at a table of `players`;
+/// the built-in ones alone if its chart file can't be read (any more).
+pub(crate) fn charts_for(config: &TrainerConfig, players: usize) -> ChartSet {
+    let config = TrainerConfig { players, ..config.clone() };
+    load_charts(&config).unwrap_or_else(|_| ChartSet::builtin(players))
 }
 
 impl Session {
@@ -242,9 +270,12 @@ impl Session {
     }
 
     /// Changes the table size (2..=9 players) and reloads the matching charts.
+    /// Chosen hero positions the new table doesn't have are dropped (see
+    /// [`HeroPosition::for_table`]).
     pub fn set_players(&mut self, players: usize) -> Result<(), String> {
         let mut cfg = self.config.clone();
         cfg.players = players;
+        cfg.hero_position = cfg.hero_position.for_table(players);
         cfg.validate()?;
         self.charts = Arc::new(load_charts(&cfg)?);
         self.config = cfg;
@@ -272,7 +303,7 @@ impl Session {
 
     /// Deals a new hand. Every hand starts with fresh `stack_bb` stacks.
     /// The hero sits in seat 0; the button position decides the hero's
-    /// position (rotating, random, or pinned to a blind).
+    /// position (rotating, random, or only the chosen positions).
     pub fn new_hand(&mut self) -> LiveHand {
         // Moving on abandons the solves of earlier hands: they would
         // otherwise keep the CPU (and the solve queue) busy while this hand
@@ -280,24 +311,16 @@ impl Session {
         self.cancel_pending_reviews();
         let n = self.config.players;
         let hero = 0;
-        let button = match self.config.hero_position {
-            // Heads-up the button is the small blind.
-            HeroPosition::Sb => {
-                if n == 2 {
-                    hero
-                } else {
-                    (hero + n - 1) % n
-                }
-            }
-            HeroPosition::Bb => {
-                if n == 2 {
-                    (hero + 1) % n
-                } else {
-                    (hero + n - 2) % n
-                }
-            }
+        let rotate = (self.button + 1) % n;
+        let button = match &self.config.hero_position {
             HeroPosition::Random => self.rng.random_range(0..n),
-            HeroPosition::Alternate => (self.button + 1) % n,
+            HeroPosition::Alternate => rotate,
+            // The button moves on (as in rotation) until the hero is in a
+            // chosen position; with one position it stays put.
+            seats @ HeroPosition::Seats(_) => (1..=n)
+                .map(|k| (self.button + k) % n)
+                .find(|&b| seats.allows(n, (hero + n - b) % n))
+                .unwrap_or(rotate),
         };
         self.button = button;
         // Table changes: now and then a player leaves and a new one (drawn
@@ -528,10 +551,25 @@ impl Session {
         let (menu, charts) = (s.config.menu.clone(), Arc::clone(&s.charts));
         let store = SessionStore::open(&root, &meta.id).map_err(|e| e.to_string())?;
         let details = store.details_path();
+        // Hands from other table sizes (the size changed during the session)
+        // get their size's charts: saves from before preflop grading are
+        // graded with them.
+        let mut other_sizes: BTreeMap<usize, Arc<ChartSet>> = BTreeMap::new();
         s.history = loaded
             .hands
             .into_iter()
-            .map(|h| LiveHand::from_saved(h, menu.clone(), Arc::clone(&charts), Some(details.clone())))
+            .map(|h| {
+                let players = h.state.num_players();
+                let charts = if players == n {
+                    Arc::clone(&charts)
+                } else {
+                    let c = other_sizes
+                        .entry(players)
+                        .or_insert_with(|| Arc::new(charts_for(&s.config, players)));
+                    Arc::clone(c)
+                };
+                LiveHand::from_saved(h, menu.clone(), charts, Some(details.clone()))
+            })
             .collect();
         s.saved = s.history.len();
         s.store = Some(store);

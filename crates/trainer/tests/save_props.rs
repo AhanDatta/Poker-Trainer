@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use trainer::nodes::{LineNode, NodeHands, SparseRange, StreetSolve};
 use trainer::save::{read_details, SavedHand, SessionStore, DETAILS};
-use trainer::{LiveHand, Session, StepResult, TrainerConfig, Variant};
+use trainer::{LiveHand, Session, SolvedBy, SolverTag, StepResult, TrainerConfig, Variant};
 
 /// A finished hand to use as the template for saved hands.
 fn template() -> &'static SavedHand {
@@ -80,6 +80,10 @@ fn streets(seed: u64) -> Vec<Arc<StreetSolve>> {
                         resolved: rng.random_bool(0.2),
                         exploitability_pct: rng.random_range(0.0..5.0),
                         notes: vec![],
+                        solver: rng.random_bool(0.5).then(|| SolverTag {
+                            by: SolvedBy::GpuFast,
+                            gpu_fallback: rng.random_bool(0.5).then(|| "why".to_string()),
+                        }),
                     }
                 })
                 .collect();

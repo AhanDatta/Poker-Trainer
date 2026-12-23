@@ -3,8 +3,9 @@
 A No-Limit Hold'em trainer for the desktop, written in Rust. Think chess
 puzzles, but for NLHE. You're dealt into a hand at a heads-up, 6-max or 9-max
 table, play it from preflop to the river against AI opponents with
-recognizable styles, and afterwards check every postflop decision on the
-hand's line against a solver: yours and your opponents'. Click any hand in
+recognizable styles, and afterwards check every decision: the preflop ones
+against the charts, and every postflop decision on the hand's line, yours and
+your opponents', against a solver. Click any hand in
 the range grid to see how each of its combos plays, or export the hand
 (history, setup and solver output) to send to someone for a second opinion.
 A separate **solver study** mode lets you browse the preflop charts and the
@@ -27,6 +28,7 @@ solver's strategy in any spot, GTO Wizard style.
 | Villain range in review: GTO charts / villain's actual style range / both | ✅ |
 | Rake (no flop, no drop, capped) | ✅ |
 | Solver-based preflop charts (heads-up, 6-max), built in | ✅ |
+| 9-max preflop charts from the preflop model, built in; `solve-preflop` makes charts for other games | ✅ approximate |
 | Solver study mode: browse charts and solutions, any line, both ranges, typed spots | ✅ (heads-up exact, 3-way approximate) |
 | Desktop app (egui): clickable table, actions, grids and timeline; keyboard shortcuts everywhere | ✅ |
 | Interactive review: every decision on the line (both players), per-combo strategies and EVs, ranges, EV grid | ✅ |
@@ -34,7 +36,8 @@ solver's strategy in any spot, GTO Wizard style.
 | Session frequency score: how your action frequencies match the solver's mixes, spot by spot | ✅ (heads-up pots) |
 | Random number (0–99) at each decision, for playing mixed strategies | ✅ |
 | Saved sessions: continue, start new, delete | ✅ |
-| Preflop grading | ❌ not yet (charts drive the AIs and the starting ranges) |
+| CSV export of saved hands and graded decisions, bb/100 by format | ✅ |
+| Preflop grading: each preflop decision against the charts (how often they play your action) | ✅ (frequencies, not EV) |
 
 ## Quick start
 
@@ -64,7 +67,7 @@ features, which is fine for a local build.
 RUSTFLAGS="-C target-cpu=native" cargo install --path crates/gui
 ```
 
-Optional, experimental: heads-up solves on an NVIDIA GPU. This needs the CUDA
+Optional, experimental: heads-up and 3-way solves on an NVIDIA GPU. This needs the CUDA
 Toolkit 13.x to build (and on Windows, Visual Studio's C++ compiler); the
 built program needs only the NVIDIA driver. Then pick **Solve on: Auto** (or
 GPU) in the setup screen, or set `backend` in the config. Without a usable
@@ -89,6 +92,8 @@ cargo run --release -- --config my.toml       # use a specific config
 cargo run --release -- --seed 42              # reproducible hands
 cargo run --release -- selfplay --hands 3     # headless: scripted hero + printed reviews (speed check)
 cargo run --release -- import-charts DIR --format lines --players 6 -o charts.txt   # convert your own ranges
+cargo run --release -- export -o DIR          # saved hands as CSV + bb/100 by format (see below)
+cargo run --release -- solve-preflop --players 9 -o charts_9max.txt   # preflop charts from the model (see below)
 cargo test --workspace                        # unit, property, end-to-end and GUI tests
 cargo run --release -p solver --example bench -- flop-exact-lean Ks7s2d   # solver benchmarks
 cargo run --release -p solver --example compare -- Ks7s2d                 # fast vs exact accuracy
@@ -110,6 +115,34 @@ for this list).
 After you fold, the rest of the hand plays out instantly. Closing the window
 saves the session (see below); a review still running is cut short.
 
+### Your position
+
+**Your position** on the setup screen (`hero_position` in the config) picks
+where you sit:
+
+* **Rotate** (the default): the button moves every hand, as at a real table
+  (heads-up: you alternate SB and BB).
+* **Random**: a random position every hand.
+* **Chosen positions**: only the positions you tick below it, e.g. only BTN,
+  or CO and BTN. Hands follow the normal rotation but skip the positions you
+  didn't tick (CO, BTN, CO, BTN, …); with one position you play it every
+  hand. The other players keep their seats around you; new players still sit
+  down now and then.
+
+Positions use the table's names. 6-max: UTG, HJ, CO, BTN, SB, BB. 9-max: UTG,
+UTG+1, UTG+2, LJ, HJ, CO, BTN, SB, BB. Heads-up: SB (the button) and BB, and
+`btn` also means the SB. In the config, names are case-insensitive:
+
+```toml
+hero_position = "btn"            # always the button
+hero_position = ["co", "btn"]    # cutoff and button only
+```
+
+A name the table size doesn't have (say `"lj"` at 6-max) is an error. When you
+switch table size on the setup screen, those positions are unticked instead;
+if none are left, you go back to Rotate. The history list and the reviews show
+your position in every hand.
+
 ### Saved sessions
 
 Every finished hand is saved, with its review, as soon as the review is done.
@@ -129,6 +162,56 @@ hand; read only when you open that hand's review). Hands saved by older
 versions have no line data: their review shows your graded decisions only. Set `sessions_dir` to keep them elsewhere,
 `save_sessions = false` to turn saving off, or pass `--no-save` for one run.
 A continued session uses its own saved settings.
+
+### Exporting hands (CSV)
+
+`poker-trainer export` writes every saved session (oldest first) as three CSV
+files in the current directory, or in `-o DIR`. Any earlier export there is
+replaced. `--session ID` exports just one session (its directory name). It then
+prints bb/100 by format:
+
+```text
+Format             Hands    Net (bb)    bb/100
+HU 100bb            1200      +54.30      +4.5
+6-max 100bb          800      -21.60      -2.7
+All                 2000      +32.70      +1.6
+```
+
+* `poker-trainer-hands.csv` has one row per hand:
+  * session and session start (UTC; hands have no time of their own), hand
+    number;
+  * players, format (`HU`, `6-max`, …), stack in bb, big blind, your position,
+    your cards, the board, and each opponent's position and style;
+  * net in chips and in bb, and whether you reached showdown;
+  * the review state (`done`, `cancelled`, `error`, or `none` when there was
+    nothing postflop to grade), graded decisions, their total EV loss in bb,
+    and the worst verdict.
+
+  bb/100 for any slice is `100 × sum(net_bb) / rows`.
+* `poker-trainer-decisions.csv` has one row per graded decision:
+  * street, board, the street's earlier actions, your cards, pot and to-call
+    in bb;
+  * your action and the best one, EV loss (bb and % pot), verdict,
+    exploitability, which solver ran, and the solver's notes.
+
+  When a review solved both the GTO and the villain's-actual ranges, both rows
+  are there. `counted = true` marks the one the in-app stats use. Join to the
+  hands file on `session` + `hand`.
+* `poker-trainer-preflop.csv` has one row per preflop decision of yours:
+  * your position, the chart spot (e.g. `HJ:R BTN:C>SB`), your cards and hand
+    class, and your action (`fold`, `call`, `raise`, `allin`);
+  * the chart's mix for your hand there (`chart_fold`, `chart_call`,
+    `chart_raise`, `chart_allin`, in %), how often it plays your action
+    (`chosen_pct`), the verdict, and the chart's main action. Spots no chart
+    covers have empty chart columns and verdict `not graded`.
+
+  Sessions saved before preflop grading existed are graded with the
+  session's charts as they are now.
+
+Net results come from settling each saved hand, just as the in-app stats do,
+so the totals match the session list. The table size and stacks are read from
+each hand, so a session where you changed the table size is split correctly.
+Fields are RFC 4180 CSV, UTF-8.
 
 ### Frequency score
 
@@ -313,6 +396,26 @@ EV is measured from the decision onwards, so folding is always worth 0. When
 the solver mixes between actions, those actions have (nearly) the same EV, and
 either choice grades as Best.
 
+**Preflop decisions** are graded against the charts the table plays by (the
+built-in ones, or yours from `charts_hu` / `charts_6max` / `charts_9max`).
+Charts say how often each action is played, not what it's worth, so a
+preflop grade is how often the chart plays the action you chose with your
+hand class:
+
+| ✓ Best | ✓ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
+|---|---|---|---|---|
+| the chart's main action, or ≥ 50% | ≥ 15% | ≥ 5% | ≥ 1% | < 1% |
+
+They show first in the review (press R after the hand, also when it ended
+preflop), with the chart's mix for your hand and your range at the spot.
+They're counted apart from the solver's grades: the title bar shows
+`Preflop N · X% in chart` (the share graded Best or Good), and accuracy,
+average loss and the frequency score stay postflop only. Spots no chart
+covers (only the fallback rules apply there) say so and aren't graded. A
+hand the chart plays one way but that is close to indifferent still grades
+harshly when you do the other thing, since there is no EV to tell a small
+difference from a big one.
+
 ## How it works
 
 ```
@@ -320,7 +423,8 @@ crates/
   holdem/   cards, 7-card evaluator, ranges, bet menu, N-player engine (side pots, rake)
   solver/   heads-up postflop DCFR solver + approximate 3-player solver (solver::multi)
   trainer/  preflop charts + importers, AI styles, hand controller, review pipeline, config,
-            per-combo line data (nodes.rs), hand export (export.rs)
+            per-combo line data (nodes.rs), hand export (export.rs), CSV export (csv_export.rs)
+  preflop/  preflop model: solves the preflop betting tree, pots that see a flop valued by equity realization
   gui/      the `poker-trainer` desktop app (eframe/egui)
 ```
 
@@ -517,13 +621,69 @@ line and the deciding position, e.g. `[UTG:R BTN:C>BB]`, each with `allin:`,
   * Hands that never reach a spot under the solver's strategy (e.g. aces
     after flatting) use position-aware rules there, so an AI that
     slow-played them doesn't fold them later.
-* **9-max** uses position-aware fallback rules (open percentages by
-  position, defense vs. opens, 3-/4-bets, all-ins), which also cover any
-  spot no chart has.
+* **9-max 100bb** (`9max_100bb_model.txt`, also used at 7 and 8 players)
+  comes from the preflop model (see "Making preflop charts" below): the
+  715 spots its solve trained well (opens, defenses, 3-bets and the common
+  4-bet lines). It is an approximation, not a full solver result.
+* **Fallback rules:** position-aware rules (open percentages by position,
+  defense vs. opens, 3-/4-bets, all-ins) cover any spot no chart has, and
+  hands a chart's solve practically never brought to a spot.
 * **Your own charts:** `import-charts` converts range collections in either
   supported layout (per-decision line files, or leaf range trees). Point
   `charts_hu` / `charts_6max` / `charts_9max` at the result; its spots
   replace the built-in ones.
+
+### Making preflop charts (`solve-preflop`)
+
+`solve-preflop` makes a chart file for a game no chart covers: another
+table size, stack depth or rake. It solves only the preflop betting, and
+values a pot that sees a flop as each player's equity times the pot times
+a **realization factor**: how much of its equity a hand actually wins
+after the flop. The factor depends on the hand, on position after the flop,
+on who raised last and on the pot (single-raised, 3-bet, 4-bet). The
+built-in factors were measured with the postflop solver on 6-max 100bb
+spots (1152 flop solves; `crates/preflop/data/realization_6max_100bb.txt`).
+
+```bash
+cargo run --release -- solve-preflop --players 9 -o charts_9max.txt
+cargo run --release -- solve-preflop --players 6 --stack 50 --rake 0 -o charts_6max_50bb.txt
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--players` | 9 | table size, 2 to 9 |
+| `--stack` | 100 | every player's stack, in big blinds (2 to 1000) |
+| `--rake` / `--rake-cap` | 5 / 3 | rake in percent of pots that see a flop, and its cap in big blinds |
+| `--deals` | 400 | millions of random deals to solve with; more is closer to the equilibrium |
+| `--threads` | 0 | worker threads (0 = every core) |
+| `--cold-callers` | 1 | most players who may cold-call one raise (the big blind, and players who already acted, always may); 2 makes 9-max about six times bigger |
+| `--factors` | built-in | a realization factors file in the same format as the built-in one |
+| `-o`, `--out` | `charts_<players>max.txt` | output file |
+| `--seed` | 1 | (global option) with `--threads 1` the same seed gives the same charts; several threads vary slightly from run to run |
+
+**What it writes:** a chart file in the usual format, with a header that
+records the settings, the factors, the seed and how converged the solve
+is: for each position, its result and how much it could gain by changing
+one decision (near 0 means converged). A hand goes into a spot's chart only
+if its strategy there was trained well (at least 200 samples and 1000
+regret updates); other hands, and spots with no such hand, use the
+fallback rules, as they do for any chart file. Frequencies are whole
+percents; mixes below 2% are dropped as sampling noise. To play with it, point `charts_hu`, `charts_6max` or
+`charts_9max` in `poker-trainer.toml` at it (by table size: 2, 3 to 6, 7
+to 9 players).
+
+**How long it takes:** on a 4-core laptop, 9-max with the default 400
+million deals takes about 7 minutes and 0.7 GB of memory; 6-max about 3
+minutes. The default is well past convergence (the gain from changing one
+decision is at most 0.04 bb/100 per position at 9-max).
+
+**How good it is:** on 6-max 100bb the model lands close to the built-in
+solver charts (mean per-hand distance 0.085; open-raise frequencies from
+UTG to the cutoff within 1 point, 3-bets against an open within 2) but
+misses blind versus blind (the big blind defends 75% against the small
+blind's open, the solver 59%). The factors were measured at 100bb with
+rake; other stacks reuse them, which is rougher the further you go from
+100bb.
 
 ## Performance
 
@@ -682,6 +842,14 @@ the turn and flop benchmarks.
   screenshots -- OUT_DIR [players] [seed] [width] [height]` plays a scripted
   hand and saves a PNG of each screen; the window size is in points
   (default 1440×900). On a headless Linux box, run it under `xvfb-run`.
+* **CSV export:**
+  * arbitrary fields (commas, quotes, line breaks) round-trip through the CSV
+    writer;
+  * the exported nets, per-format totals and bb/100 equal the session's own
+    stats, for random tables, table-size changes and hero lines;
+  * the counted decisions and their EV loss equal the stats of a reviewed
+    session;
+  * hands saved before reviews recorded their solver still export.
 * **Debug-build sentinels.** The engine re-checks its invariants after every
   action. The solver checks strategies, reach and values for validity at
   every node. They're free in release builds.
@@ -701,7 +869,7 @@ game = "typical"             # tough | typical | soft | wild | custom
 custom_table = { Reg = 2, TAG = 1, Fish = 1, Maniac = 1 }   # with game = "custom"
 seat_change_pct = 2.0        # chance per opponent and hand that a new player sits down (0 = never, 100 = every hand)
 show_opponent_style = false  # reveal styles during the hand (always shown in the review)
-hero_position = "alternate"  # alternate (rotate) | random | sb | bb
+hero_position = "alternate"  # alternate (rotate) | random | a position ("btn") | a list (["co", "btn"]); see "Your position"
 stack_bb = 100.0
 rake_pct = 5.0               # 0 = no rake
 rake_cap_bb = 3.0
@@ -713,7 +881,7 @@ villain_range = "gto"        # gto | actual | both
 target_exploitability_pct = 0.5
 max_memory_gb = 5.0
 threads = 0                  # 0 = all cores
-backend = "cpu"              # cpu | auto | gpu: where heads-up solves run (GPU needs a `--features gpu` build)
+backend = "cpu"              # cpu | auto | gpu: where heads-up and 3-way solves run (GPU needs a `--features gpu` build)
 multiway_turn_samples = 8    # 3-way pots
 multiway_river_samples = 4
 
@@ -746,9 +914,11 @@ the presets in `crates/trainer/src/profiles.rs`.
 * **4+-way pots** aren't analyzed.
 * **3-way solves are approximate:** sampled runouts (including all-in
   runouts) and simplified later streets, and no equilibrium guarantee.
-* **Preflop grading** isn't implemented, and the frequency score covers only
-  postflop decisions in heads-up pots (3-way solves are too noisy to score
-  frequencies against).
+* **Preflop grades are chart frequencies, not EV:** they say how often the
+  chart plays your action, so near-indifferent hands can grade harshly, and
+  they are only as good as the charts (the 9-max ones are a model's). The
+  frequency score covers only postflop decisions in heads-up pots (3-way
+  solves are too noisy to score frequencies against).
 * **Frequency score blind spots:** a spot type pools all your hands, so
   swapping hands (bluffing one the solver checks while checking one it
   bluffs) keeps the totals right. The mixing measure and the EV grades
@@ -758,7 +928,11 @@ the presets in `crates/trainer/src/profiles.rs`.
 * **Study mode** uses the sizes from the bet-size editor for every spot (no
   per-spot sizes). Its 3-way solves have the same limits as the 3-way
   review.
-* **9-max charts** use fallback rules; no public solver set was found.
+* **9-max charts** come from the preflop model, not a full solver (no
+  public 9-max solver set was found). Checked on 6-max against the
+  built-in solver charts, its open and defend frequencies are mostly within
+  a few points, but blind versus blind is off: the big blind defends too
+  much against the small blind (75% vs. 59%).
 * **Exact flop solves still take minutes** on a 4-core machine. Wider SIMD,
   single-pass sweeps and predictive CFR variants were tried and didn't help
   (see the solver sections); the remaining levers are smaller trees (e.g.

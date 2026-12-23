@@ -4,6 +4,7 @@ use crate::ai::{concrete_preflop, AiPlayer};
 use crate::fmt::{action_verb, bb, ActionContext};
 use crate::nodes::StreetSolve;
 use crate::preflop::{availability, chart_policy, line_range, spot_key, ChartSet, PreDecision};
+use crate::preflop_grade::{self, PreflopGrade};
 use crate::profiles::Profile;
 use crate::review::{Review, ReviewSetup, Snapshot};
 use crate::save::{DetailsRef, SavedHand, SavedReview};
@@ -63,6 +64,9 @@ pub struct LiveHand {
     charts: Arc<ChartSet>,
     review_settings: Option<crate::config::SolverSettings>,
     review: Option<Review>,
+    /// The hero's preflop decisions graded against the charts (once the
+    /// hand is over).
+    preflop_grades: Vec<PreflopGrade>,
     rng: StdRng,
     /// Seed of the hero's random numbers (see [`LiveHand::roll`]).
     roll_seed: u64,
@@ -104,6 +108,7 @@ impl LiveHand {
             charts: setup.charts,
             review_settings: setup.review,
             review: None,
+            preflop_grades: Vec::new(),
             rng,
             roll_seed: mix64(setup.id),
             details: None,
@@ -137,6 +142,7 @@ impl LiveHand {
             review: self.review.as_ref().map(|r| r.with_status(SavedReview::from_status)),
             details: self.details.as_ref().map(|d| d.1),
             streets: self.review.as_ref().map(|r| r.with_status(|st| st.streets.clone())).unwrap_or_default(),
+            preflop_grades: Some(self.preflop_grades.clone()),
         }
     }
 
@@ -179,6 +185,10 @@ impl LiveHand {
         let review = h.review.map(|r| {
             Review::finished(Snapshot { state: h.state.clone(), preflop: h.preflop.clone() }, r.into_status())
         });
+        let preflop_grades = h.preflop_grades.unwrap_or_else(|| {
+            let hole = h.state.hole.get(h.hero).copied();
+            hole.map_or_else(Vec::new, |hole| preflop_grade::grade(&charts, &h.preflop, h.hero, hole))
+        });
         LiveHand {
             id: h.id,
             state: h.state,
@@ -192,6 +202,7 @@ impl LiveHand {
             charts,
             review_settings: None,
             review,
+            preflop_grades,
             rng,
             roll_seed: h.roll_seed,
             details: details.zip(h.details),
@@ -206,6 +217,11 @@ impl LiveHand {
 
     pub fn menu(&self) -> &BetMenu {
         &self.menu
+    }
+
+    /// The charts the hand was played by.
+    pub fn charts(&self) -> &Arc<ChartSet> {
+        &self.charts
     }
 
     /// Sets the seed of the hero's random numbers (separate from the deal,
@@ -288,6 +304,10 @@ impl LiveHand {
                 self.push_log(None, format!("{street}: {shown}  (pot {})", bb(self.state.pot())));
                 if street == Street::Flop {
                     self.on_flop();
+                }
+                // An all-in runout ends with the last card, not an action.
+                if self.state.phase == Phase::Finished {
+                    self.on_finish();
                 }
                 self.after_change();
                 StepResult::Dealt(street)
@@ -415,9 +435,12 @@ impl LiveHand {
         }
     }
 
+    /// Once the hand is over (after the last action, or the last card of
+    /// an all-in runout): grades the preflop decisions and logs the
+    /// showdown and who wins what.
     fn on_finish(&mut self) {
-        // Deal out remaining board cards only for display when all-in? The
-        // engine already ran out the board for all-in hands; nothing to do.
+        self.preflop_grades =
+            preflop_grade::grade(&self.charts, &self.preflop, self.hero, self.state.hole[self.hero]);
         let st = self.state.settle();
         if st.showdown {
             for p in self.state.players_in_hand() {
@@ -475,6 +498,12 @@ impl LiveHand {
 
     pub fn review(&self) -> Option<&Review> {
         self.review.as_ref()
+    }
+
+    /// The hero's preflop decisions graded against the charts (empty until
+    /// the hand is over).
+    pub fn preflop_grades(&self) -> &[PreflopGrade] {
+        &self.preflop_grades
     }
 
     pub fn villain_profile(&self) -> Option<&Profile> {

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use solver::NodeInfo;
 
 use crate::review::Variant;
+use crate::solver_tag::SolverTag;
 
 // ---------------------------------------------------------------------------
 // Compact storage
@@ -186,6 +187,10 @@ pub struct LineNode {
     /// The node comes from a re-solve started at a rarely reached point.
     pub resolved: bool,
     pub exploitability_pct: f64,
+    /// The solver that produced this node (`None`: saved before solvers
+    /// were recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver: Option<SolverTag>,
     #[serde(default)]
     pub notes: Vec<String>,
 }
@@ -599,6 +604,7 @@ mod tests {
             reach_fraction: vec![1.0, 1.0],
             resolved: false,
             exploitability_pct: 0.3,
+            solver: None,
             notes: Vec::new(),
         };
         let classes = node.class_strategies(&[]);

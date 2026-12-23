@@ -54,6 +54,20 @@ use tree::{Builder, Kind, Tree, TreeParams};
 /// Whether this build can solve on the GPU (the `gpu` feature).
 pub const GPU_SUPPORT: bool = cfg!(feature = "gpu");
 
+/// Where a solve ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SolvedOn {
+    /// The CPU (also after a GPU that couldn't be used or failed mid-solve;
+    /// [`Solver::gpu_error`] says why).
+    #[default]
+    Cpu,
+    /// The GPU with double-single terminal sums (`GpuPrecision::Fast`).
+    GpuFast,
+    /// The GPU with f64 terminal sums, bit-identical to the CPU
+    /// (`GpuPrecision::Exact`).
+    GpuExact,
+}
+
 /// Where solves run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
@@ -301,6 +315,8 @@ pub struct Solver {
     gpu: Option<Box<gpu::Engine>>,
     /// Why the last solve didn't use the GPU, or abandoned it.
     gpu_error: Option<String>,
+    /// Where the last solve ran.
+    solved_on: SolvedOn,
 }
 
 impl Solver {
@@ -392,6 +408,7 @@ impl Solver {
             #[cfg(feature = "gpu")]
             gpu: None,
             gpu_error: None,
+            solved_on: SolvedOn::Cpu,
         })
     }
 
@@ -467,6 +484,31 @@ impl Solver {
     /// evenly) of each player under the average strategies.
     pub fn root_values(&self) -> [f64; 2] {
         cfr::root_values(&self.ctx(), Mode::Average)
+    }
+
+    /// Value of each of player `p`'s hands (in `hands().combos[p]` order)
+    /// under the average strategies, in chips: what the hand gets back from
+    /// the pot minus what it puts in after the root, against the opponent's
+    /// root range with card removal. A hand that folds at once is worth 0;
+    /// one that no opponent hand is compatible with is worth 0.
+    pub fn hand_values(&self, p: usize) -> Vec<f32> {
+        assert!(p < 2, "heads-up: player 0 or 1");
+        let ctx = self.ctx();
+        let opp = &self.hands.weights[p ^ 1];
+        let compat = self.hands.compatible_reach(p, opp);
+        let mut v = vec![0f32; self.hands.len(p)];
+        cfr::traverse(&ctx, 0, p, opp, Mode::Average, &mut v);
+        v.iter()
+            .zip(&compat)
+            .map(|(&x, &c)| {
+                let denom = c * ctx.norm;
+                if denom > 0.0 {
+                    (x as f64 / denom + ctx.half_pot) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect()
     }
 
     /// Runs DCFR iterations until the target exploitability or iteration cap
@@ -557,10 +599,19 @@ impl Solver {
                 )
                 .and_then(|p| self.download_from_gpu().map(|()| p));
             match result {
-                Ok(p) => return p,
+                Ok(p) => {
+                    if let Some(engine) = &self.gpu {
+                        self.solved_on = match engine.precision() {
+                            gpu::GpuPrecision::Fast => SolvedOn::GpuFast,
+                            gpu::GpuPrecision::Exact => SolvedOn::GpuExact,
+                        };
+                    }
+                    return p;
+                }
                 Err(e) => self.fall_back_to_cpu(e),
             }
         }
+        self.solved_on = SolvedOn::Cpu;
         match self.run_solve(
             opts,
             cancel,
@@ -685,6 +736,11 @@ impl Solver {
         {
             false
         }
+    }
+
+    /// Where the last solve ran (the CPU before any solve).
+    pub fn solved_on(&self) -> SolvedOn {
+        self.solved_on
     }
 
     /// Why the GPU wasn't used (`config.backend`) or was abandoned during a

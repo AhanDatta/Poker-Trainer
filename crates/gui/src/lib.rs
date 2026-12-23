@@ -7,12 +7,14 @@
 
 pub mod app;
 pub mod charts_cmd;
+pub mod export_cmd;
 pub mod history;
 pub mod review;
 mod score;
 pub mod selfplay;
 pub mod setup;
 pub mod sizes;
+pub mod solve_preflop_cmd;
 pub mod strategy;
 pub mod study;
 mod table;
