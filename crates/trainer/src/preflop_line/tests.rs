@@ -22,9 +22,22 @@ fn lines_in_words() {
 #[test]
 fn rare_frequencies_dont_read_as_zero() {
     assert_eq!(freq_text(0.0), "0%");
+    assert_eq!(freq_text(5.96e-8), "0%", "a rounding error isn't a rare action");
     assert_eq!(freq_text(0.002), "under 1%");
+    assert_eq!(freq_text(0.0077), "under 1%");
     assert_eq!(freq_text(0.3), "30%");
+    assert_eq!(freq_text(0.29), "29%");
     assert_eq!(freq_text(1.0), "100%");
+    // Just under a limit doesn't read as reaching it; at it (with rounding
+    // in the last bit) it does.
+    assert_eq!(freq_text(0.146), "14.6%");
+    assert_eq!(freq_text(0.1496), "14.9%");
+    assert_eq!(freq_text(0.048), "4.8%");
+    assert_eq!(freq_text(0.0259), "2.6%", "as the tables round it");
+    assert_eq!(freq_text(0.9998), "99.9%", "not always");
+    assert_eq!(freq_text(0.498), "49.8%");
+    assert_eq!(freq_text(0.149_999_99), "15%");
+    assert_eq!(freq_text(0.049_999_95), "5%");
 }
 
 /// Plays hands without the solver; the hero's preflop action is `pick` of
@@ -100,7 +113,14 @@ fn grade_texts_say_how_often_the_chart_does_it() {
     );
     let mut none = first_in("AhAs", PreAction::Raise);
     none.grade.as_mut().unwrap().chart = None;
-    assert!(none.grade_text().contains("no chart covers this spot"));
+    assert!(none.charted);
+    assert_eq!(none.grade_text(), "not graded: no chart covered this spot when the hand was played");
+    none.charted = false;
+    assert_eq!(none.grade_text(), "not graded: no chart covers this spot (only rough fallback rules)");
+    none.grade = None;
+    assert_eq!(none.grade_text(), "not graded (yet)");
+    assert_eq!(with([1.0 - 5.96e-8, 0.0, 5.96e-8, 0.0]), "the chart never does this here (Fold instead)");
+    assert_eq!(with([0.003, 0.0, 0.997, 0.0]), "the chart does this 99.7% of the time here, its main action");
 }
 
 /// The charts can change between the hand and its review (a new chart file):
@@ -118,9 +138,87 @@ fn saved_grades_keep_their_frequencies_when_the_charts_change() {
             if then.grade.is_some() {
                 assert_eq!(now.mix, then.mix);
                 assert_eq!(now.charts_changed, then.charted, "{}", now.key);
+                assert_eq!(now.charts_note().is_some_and(|n| n.contains("is gone")), then.charted);
             }
         }
     }
+}
+
+/// Verdicts saved before grades had a tolerance are worked out again from
+/// the saved frequencies when the hand is loaded.
+#[test]
+fn saved_verdicts_are_worked_out_again() {
+    let session = play(6, 3, 6, |h, k| h + k);
+    let mut graded = 0;
+    for hand in &session.history {
+        let mut saved = hand.to_saved();
+        for g in saved.preflop_grades.iter_mut().flatten().filter(|g| g.verdict.is_some()) {
+            g.verdict = Some(Verdict::Blunder);
+            graded += 1;
+        }
+        let loaded = LiveHand::from_saved(saved, hand.menu().clone(), Arc::clone(hand.charts()), None);
+        assert_eq!(loaded.preflop_grades(), hand.preflop_grades());
+    }
+    assert!(graded >= 3, "{graded} graded");
+}
+
+/// The same with charts that still cover the spots but play them another
+/// way: flagged exactly where the hand's own mix differs.
+#[test]
+fn changed_frequencies_are_flagged() {
+    let session = play(6, 3, 12, |h, k| h + k);
+    let mut differ = 0;
+    for hand in &session.history {
+        let mut other = ChartSet { charts: hand.charts().charts.clone(), players: 6 };
+        for chart in other.charts.values_mut() {
+            for f in &mut chart.freqs {
+                f.swap(0, 2);
+            }
+        }
+        let other = Arc::new(other);
+        let moved = LiveHand::from_saved(hand.to_saved(), hand.menu().clone(), Arc::clone(&other), None);
+        for (now, then) in preflop_line(&moved).iter().zip(preflop_line(hand)) {
+            if then.verdict().is_none() {
+                assert!(!now.charts_changed && now.charts_note().is_none());
+                continue;
+            }
+            let fresh = class_mix(
+                &other.freqs(&now.key, now.class, &hand.preflop[now.index].avail).0,
+                &now.node.choices,
+            );
+            let changed = fresh.iter().zip(&then.mix).any(|(a, b)| (a - b).abs() > 1e-3);
+            assert_eq!(now.charts_changed, changed, "{}", now.key);
+            assert_eq!(now.charts_note().is_some_and(|n| n.starts_with("The charts changed")), changed);
+            assert_eq!((&now.mix, &now.grade), (&then.mix, &then.grade), "as it was graded");
+            differ += changed as usize;
+        }
+    }
+    assert!(differ >= 3, "{differ} changed");
+}
+
+/// A decision no chart covered when it was played stays ungraded when one
+/// does now, and says that rather than "no chart covers this spot".
+#[test]
+fn a_chart_added_since_doesnt_grade_the_hand() {
+    let session = play(6, 3, 6, |h, k| h + k);
+    let none = Arc::new(ChartSet { charts: Default::default(), players: 6 });
+    let mut covered = 0;
+    for hand in &session.history {
+        let mut saved = hand.to_saved();
+        saved.preflop_grades = None;
+        let ungraded = LiveHand::from_saved(saved, hand.menu().clone(), Arc::clone(&none), None);
+        assert!(ungraded.preflop_grades().iter().all(|g| g.verdict.is_none()));
+        let now =
+            LiveHand::from_saved(ungraded.to_saved(), hand.menu().clone(), Arc::clone(hand.charts()), None);
+        for d in preflop_line(&now).iter().filter(|d| d.seat() == now.hero) {
+            assert_eq!(d.verdict(), None);
+            assert_eq!(d.charts_changed, d.charted);
+            assert_eq!(d.charts_note().is_some_and(|n| n.contains("covers this spot now")), d.charted);
+            assert_eq!(d.grade_text().contains("when the hand was played"), d.charted);
+            covered += d.charted as usize;
+        }
+    }
+    assert!(covered >= 3, "{covered} covered now");
 }
 
 proptest! {
@@ -149,6 +247,32 @@ proptest! {
                 prop_assert_eq!((d.pot, d.to_call), (rec.pot_before, rec.to_call_before));
                 let taken = d.taken.expect("table actions are on the menu");
                 prop_assert_eq!(d.node.actions[taken], rec.action);
+                // The hand is the acting player's own.
+                let hole = hand.state.hole[d.seat()];
+                prop_assert_eq!(d.class, HandClass::of_cards(hole[0], hole[1]).grid_index());
+                prop_assert_eq!(d.taken_freq(), Some(d.mix[taken]));
+                prop_assert_eq!(d.in_range(), d.node.grid[d.class].is_some());
+                prop_assert!(d.mix.iter().all(|&x| x <= d.mix[d.main_action()]));
+                let roll = hand.roll(d.history_index);
+                // Low numbers pick the most aggressive action.
+                let pick = d.rng_pick(roll);
+                let above: f32 = d.mix[pick + 1..].iter().sum();
+                prop_assert!(100.0 * above <= roll as f32 + 1.0, "{:?} at {}", d.mix, roll);
+                prop_assert!(100.0 * (above + d.mix[pick]) >= roll as f32, "{:?} at {}", d.mix, roll);
+                // The whole range's mix: its hands', by their combos in it.
+                let mut total = vec![0f64; d.node.actions.len()];
+                let mut mass = 0f64;
+                for (g, c) in d.node.grid.iter().enumerate() {
+                    let Some(c) = c else { continue };
+                    let combos = HandClass::from_grid_index(g).num_combos() as f64 * c.weight as f64;
+                    mass += combos;
+                    for (t, &x) in total.iter_mut().zip(&c.strategy) {
+                        *t += combos * x as f64;
+                    }
+                }
+                for (t, r) in total.iter().zip(&d.node.range_strategy) {
+                    prop_assert!((t / mass.max(1e-12) - r).abs() < 1e-6, "{} {:?}", d.key, d.node.range_strategy);
+                }
                 let study = nav.node().expect("the line goes on");
                 prop_assert_eq!(&study.position, &d.node.position);
                 prop_assert_eq!(&study.actions, &d.node.actions);

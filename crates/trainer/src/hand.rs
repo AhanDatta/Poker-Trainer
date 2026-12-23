@@ -8,7 +8,7 @@ use crate::preflop_grade::{self, PreflopGrade};
 use crate::profiles::Profile;
 use crate::review::{Review, ReviewSetup, Snapshot};
 use crate::save::{DetailsRef, SavedHand, SavedReview};
-use holdem::game::{Phase, Settlement};
+use holdem::game::{ActionRecord, Phase, Settlement};
 use holdem::{Action, BetMenu, Card, CardSet, Chips, Deck, GameError, HandState, Street, TableConfig};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -185,10 +185,13 @@ impl LiveHand {
         let review = h.review.map(|r| {
             Review::finished(Snapshot { state: h.state.clone(), preflop: h.preflop.clone() }, r.into_status())
         });
-        let preflop_grades = h.preflop_grades.unwrap_or_else(|| {
-            let hole = h.state.hole.get(h.hero).copied();
-            hole.map_or_else(Vec::new, |hole| preflop_grade::grade(&charts, &h.preflop, h.hero, hole))
-        });
+        let preflop_grades = match h.preflop_grades {
+            Some(grades) => grades.into_iter().map(PreflopGrade::regraded).collect(),
+            None => {
+                let hole = h.state.hole.get(h.hero).copied();
+                hole.map_or_else(Vec::new, |hole| preflop_grade::grade(&charts, &h.preflop, h.hero, hole))
+            }
+        };
         LiveHand {
             id: h.id,
             state: h.state,
@@ -513,6 +516,15 @@ impl LiveHand {
     /// Whether the hero has folded (the rest of the hand can be skipped).
     pub fn hero_folded(&self) -> bool {
         self.state.folded[self.hero]
+    }
+
+    /// Whether the hero was still in the hand when the flop came (all-in
+    /// counts).
+    pub fn hero_saw_flop(&self) -> bool {
+        let folded = |r: &ActionRecord| {
+            r.street == Street::Preflop && r.player == self.hero && r.action == Action::Fold
+        };
+        !self.state.board.is_empty() && !self.state.history.iter().any(folded)
     }
 
     /// Short description of the opposition: the villain's style heads-up or

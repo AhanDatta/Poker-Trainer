@@ -392,7 +392,7 @@ pub fn preflop_rows(s: &LoadedSession) -> Vec<PreflopRow<'_>> {
     for h in hands {
         let Some(hole) = h.state.hole.get(h.hero).copied() else { continue };
         let grades = match &h.preflop_grades {
-            Some(g) => g.clone(),
+            Some(g) => g.iter().cloned().map(PreflopGrade::regraded).collect(),
             None => {
                 let players = h.state.num_players();
                 let charts = charts

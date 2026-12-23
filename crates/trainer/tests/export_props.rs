@@ -10,9 +10,11 @@ use holdem::{Action, Street};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use trainer::export::{hand_json, hand_markdown, hand_markdown_with, ExportOptions};
 use trainer::fmt::BB;
+use trainer::preflop::ChartSet;
 use trainer::preflop_line::preflop_line;
 use trainer::{LiveHand, Session, StepResult, TrainerConfig};
 
@@ -52,12 +54,7 @@ fn action_lines(md: &str) -> Vec<&str> {
 
 /// Checks the preflop part of both exports against the hand's preflop line
 /// and grades.
-fn check_preflop(
-    hand: &LiveHand,
-    json: &serde_json::Value,
-    md: &str,
-    opts: ExportOptions,
-) -> Result<(), TestCaseError> {
+fn check_preflop(hand: &LiveHand, json: &serde_json::Value, md: &str) -> Result<(), TestCaseError> {
     let line = preflop_line(hand);
     let rows = json["preflop"].as_array().unwrap();
     prop_assert_eq!(rows.len(), line.len());
@@ -70,9 +67,12 @@ fn check_preflop(
         let taken = d.taken.expect("the action is one of the table's");
         prop_assert_eq!(d.node.actions[taken], rec.action);
         prop_assert_eq!(row["taken"].as_str(), Some(&*d.node.labels[taken]));
-        for mix in [&row["mix"], &row["range_strategy"]] {
-            let sum: f64 = mix.as_object().unwrap().values().map(|v| v.as_f64().unwrap()).sum();
-            prop_assert!((sum - 1.0).abs() < 1e-3, "{} adds up to {}", mix, sum);
+        prop_assert_eq!(row["charted"].as_bool(), Some(d.charted));
+        prop_assert_eq!(row["charts_changed"].as_bool(), d.grade.as_ref().map(|_| d.charts_changed));
+        for (a, l) in d.node.labels.iter().enumerate() {
+            let near = |v: &serde_json::Value, x: f64| (v[l.as_str()].as_f64().unwrap() - x).abs() < 1e-4;
+            prop_assert!(near(&row["mix"], d.mix[a] as f64), "{} {:?}", row, d.mix);
+            prop_assert!(near(&row["range_strategy"], d.node.range_strategy[a]), "{} {:?}", row, d.node);
         }
         if !row["grade"].is_null() {
             prop_assert_eq!(rec.player, hand.hero, "only the hero is graded");
@@ -87,18 +87,72 @@ fn check_preflop(
     let section = section.map_or("", |s| s.split("\n## ").next().unwrap());
     let shown =
         line.iter().filter(|d| d.seat() == hand.hero || d.node.actions[d.taken.unwrap()] != Action::Fold);
-    let texts: Vec<String> = shown
-        .map(|d| match d.verdict() {
-            Some(v) => format!("chose **{}** — {} {}: {}", d.label(), v.symbol(), v.label(), d.grade_text()),
-            None => format!("chose **{}**", d.label()),
-        })
-        .collect();
+    let shown: Vec<_> = shown.collect();
     let blocks: Vec<&str> = section.split("\n#### ").skip(1).collect();
-    prop_assert_eq!(blocks.len(), texts.len(), "one block per decision shown:\n{}", section);
-    for (b, t) in blocks.iter().zip(&texts) {
-        prop_assert!(b.contains(t.as_str()), "{:?} in\n{}", t, b);
+    prop_assert_eq!(blocks.len(), shown.len(), "one block per decision shown:\n{}", section);
+    for (b, d) in blocks.iter().zip(&shown) {
+        let mut texts = vec![format!("chose **{}**", d.label())];
+        if let Some(v) = d.verdict() {
+            texts.push(format!("— {} {}: {}", v.symbol(), v.label(), d.grade_text()));
+        } else if d.seat() == hand.hero {
+            // Without a grade: not over yet, or no chart.
+            let why = if hand.is_finished() { "no chart covers this spot" } else { "not graded (yet)" };
+            texts.push(why.to_string());
+        }
+        if d.seat() == hand.hero {
+            // The hand's mix, then the range's.
+            for (a, l) in d.node.labels.iter().enumerate() {
+                let mark = if d.taken == Some(a) { " ← chosen" } else { "" };
+                let (mix, range) = (100.0 * d.mix[a] as f64, 100.0 * d.node.range_strategy[a]);
+                texts.push(format!("| {l}{mark} | {mix:.1}% | {range:.1}% |"));
+            }
+            if d.verdict().is_some() {
+                let roll = hand.roll(d.history_index);
+                let pick = &d.node.labels[d.rng_pick(roll)];
+                texts.push(format!("{roll:02} → the chart's mix plays {pick}."));
+            }
+        }
+        if d.seat() == hand.hero {
+            texts.extend(d.charts_note().map(String::from));
+        }
+        for t in &texts {
+            prop_assert!(b.contains(t.as_str()), "{:?} in\n{}", t, b);
+        }
     }
-    prop_assert!(opts.reveal_cards || !section.contains("actual hand"), "{}", section);
+    Ok(())
+}
+
+/// Without `reveal_cards`, no part of the Markdown shows (or describes) an
+/// opponent's hand that wasn't shown down.
+fn check_hidden_cards(hand: &LiveHand, md: &str) -> Result<(), TestCaseError> {
+    let shown_down = hand.settlement().is_some_and(|s| s.showdown);
+    // The board and the hero's cards show anyway; a pair of cards is hidden.
+    for p in (0..hand.state.num_players()).filter(|&p| p != hand.hero) {
+        if shown_down && !hand.state.folded[p] {
+            continue;
+        }
+        let [a, b] = hand.state.hole[p];
+        let text = |c: holdem::Card| trainer::nodes::card_text(c);
+        for pair in [
+            format!("{} {}", text(a), text(b)),
+            format!("{} {}", text(b), text(a)),
+            format!("{}{}", text(a), text(b)),
+            format!("{}{}", text(b), text(a)),
+        ] {
+            prop_assert!(!md.contains(&pair), "{} of seat {} in\n{}", pair, p, md);
+        }
+        // Nor what the strategy is for it, at the seat's own decisions.
+        let head = format!("{} (", hand.state.position_name(p));
+        for block in md.split("\n#### ").filter(|b| b.starts_with(&head)) {
+            let own = block.split("\n## ").next().unwrap();
+            for text in ["Hand class", "Their actual hand"] {
+                prop_assert!(!own.contains(text), "{} of seat {} in\n{}", text, p, own);
+            }
+        }
+    }
+    if !shown_down {
+        prop_assert!(!md.contains("Their actual hand"), "{}", md);
+    }
     Ok(())
 }
 
@@ -140,9 +194,10 @@ fn check(hand: &LiveHand, cfg: &TrainerConfig) -> Result<(), TestCaseError> {
             let want = format!("Result for Hero: {sign}{}", trainer::fmt::bb(net.abs()));
             prop_assert!(md.contains(&want), "{} in\n{}", want, md);
         }
-        check_preflop(hand, &json, &md, opts)?;
+        check_preflop(hand, &json, &md)?;
         if !opts.reveal_cards {
             prop_assert!(!md.contains("revealed for review"));
+            check_hidden_cards(hand, &md)?;
         }
     }
     Ok(())
@@ -202,4 +257,63 @@ proptest! {
 
 fn json_streets(hand: &LiveHand, cfg: &TrainerConfig) -> usize {
     hand_json(hand, cfg)["streets"].as_array().map_or(0, |a| a.len())
+}
+
+/// With the solver off, the export of a hand that saw a flop says so (it
+/// used to say the hand ended preflop).
+#[test]
+fn a_hand_without_a_solver_says_why() {
+    let mut cfg = config(4, 6);
+    cfg.solver.enabled = false;
+    let mut session = Session::new(cfg.clone()).unwrap();
+    let (mut flops, mut without) = (0, 0);
+    for k in 0..30 {
+        let mut hand = session.new_hand();
+        while hand.run_until_hero() == StepResult::HeroToAct {
+            let acts = hand.hero_actions();
+            let call = acts.iter().copied().find(|a| matches!(a, Action::Check | Action::Call));
+            hand.hero_act(call.filter(|_| k % 2 == 0).unwrap_or(acts[0])).unwrap();
+        }
+        let md = hand_markdown(&hand, &cfg);
+        let folded_early = hand
+            .state
+            .history
+            .iter()
+            .any(|r| r.player == hand.hero && r.street == Street::Preflop && r.action == Action::Fold);
+        let flop = !hand.state.board.is_empty() && !folded_early;
+        assert_eq!(md.contains("The solver review was off"), flop, "{md}");
+        assert_eq!(md.contains("No postflop play to review"), !flop, "{md}");
+        flops += flop as usize;
+        without += !flop as usize;
+        session.finish_hand(hand);
+    }
+    assert!(flops > 3 && without > 3, "{flops} {without}");
+}
+
+/// Hands whose charts changed since they were graded (here: the charts are
+/// gone) say so, in both formats, and keep the grades and the hand's mix.
+#[test]
+fn changed_charts_are_said() {
+    let mut cfg = config(4, 6);
+    cfg.solver.enabled = false;
+    let mut session = Session::new(cfg.clone()).unwrap();
+    let mut changed = 0;
+    for _ in 0..12 {
+        let mut hand = session.new_hand();
+        while hand.run_until_hero() == StepResult::HeroToAct {
+            let acts = hand.hero_actions();
+            hand.hero_act(acts[0]).unwrap();
+        }
+        let none = Arc::new(ChartSet { charts: Default::default(), players: 6 });
+        let hand = LiveHand::from_saved(hand.to_saved(), hand.menu().clone(), none, None);
+        let (json, md) = (hand_json(&hand, &cfg), hand_markdown(&hand, &cfg));
+        check_preflop(&hand, &json, &md).unwrap();
+        let graded = hand.preflop_grades().iter().filter(|g| g.verdict.is_some()).count();
+        let flags = json["preflop"].as_array().unwrap().iter().filter(|r| r["charts_changed"] == true);
+        assert_eq!(flags.count(), graded);
+        assert_eq!(md.matches("The chart this was graded with is gone").count(), graded, "{md}");
+        changed += graded;
+        session.finish_hand(hand);
+    }
+    assert!(changed > 3, "{changed}");
 }

@@ -389,7 +389,14 @@ fn preflop_rows_list_every_hero_preflop_decision() {
         h.preflop_grades = None;
     }
     let regraded: Vec<Vec<String>> = preflop_rows(&old).iter().map(|r| r.fields()).collect();
-    assert_eq!(regraded, rows.iter().map(|r| r.fields()).collect::<Vec<_>>());
+    let fields: Vec<Vec<String>> = rows.iter().map(|r| r.fields()).collect();
+    assert_eq!(regraded, fields);
+    // Saved verdicts are worked out again from the saved frequencies.
+    let mut stale = loaded.clone();
+    for g in stale.hands.iter_mut().flat_map(|h| h.preflop_grades.iter_mut().flatten()) {
+        g.verdict = g.verdict.map(|_| Verdict::Blunder);
+    }
+    assert_eq!(preflop_rows(&stale).iter().map(|r| r.fields()).collect::<Vec<_>>(), fields);
 }
 
 fn play_session(seed: u64, players: [usize; 2], hands: usize) -> Session {

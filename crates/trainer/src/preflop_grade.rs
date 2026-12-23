@@ -9,6 +9,11 @@ use crate::preflop::{ChartSet, Freqs, PreAction, PreDecision};
 use crate::review::Verdict;
 use holdem::{Card, HandClass};
 
+/// Differences between frequencies below this are rounding: charts have at
+/// most four decimals, and the arithmetic on them (class averages, remapping
+/// to the available actions) leaves errors around 1e-7.
+pub const FREQ_EPS: f32 = 1e-5;
+
 /// The grade of one hero preflop decision.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreflopGrade {
@@ -35,22 +40,32 @@ impl PreflopGrade {
         let f = self.chart?;
         PreAction::ALL.into_iter().max_by(|a, b| f[a.index()].total_cmp(&f[b.index()]))
     }
+
+    /// A saved grade with the verdict its frequencies give now. (Grades
+    /// first compared them without a tolerance, so some at exactly 15%, 5%
+    /// or 1% were saved one step too low.)
+    pub fn regraded(mut self) -> PreflopGrade {
+        self.verdict = self.chart.map(|f| verdict_of(&f, self.chosen));
+        self
+    }
 }
 
 /// The verdict for choosing `chosen` where the chart plays `freqs`:
 /// ✓ Best for the chart's most frequent action (or one played at least half
 /// the time), ✓ Good at 15% or more, ?! Inaccuracy at 5%, ? Mistake at 1%,
-/// ?? Blunder below.
+/// ?? Blunder below. Frequencies within rounding ([`FREQ_EPS`]) of a limit
+/// count as reaching it.
 pub fn verdict_of(freqs: &Freqs, chosen: PreAction) -> Verdict {
     let f = freqs[chosen.index()];
     let top = freqs.iter().copied().fold(0.0f32, f32::max);
-    if f >= 0.5 || (f > 0.0 && f >= top - 1e-6) {
+    let at_least = |limit: f32| f >= limit - FREQ_EPS;
+    if at_least(0.5) || (f > 0.0 && at_least(top)) {
         Verdict::Best
-    } else if f >= 0.15 {
+    } else if at_least(0.15) {
         Verdict::Good
-    } else if f >= 0.05 {
+    } else if at_least(0.05) {
         Verdict::Inaccuracy
-    } else if f >= 0.01 {
+    } else if at_least(0.01) {
         Verdict::Mistake
     } else {
         Verdict::Blunder

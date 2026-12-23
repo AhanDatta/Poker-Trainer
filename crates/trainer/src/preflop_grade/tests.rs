@@ -85,6 +85,74 @@ fn spots_without_a_chart_are_not_graded() {
     assert_eq!(grade(&charts, &[odd], 3, cards("Ah As"))[0].verdict, None);
 }
 
+/// The grade a frequency should get, on the chart's own four decimals.
+fn by_decimals(freqs: &Freqs, chosen: PreAction) -> Verdict {
+    let round = |f: f32| (f as f64 * 10_000.0).round() as i64;
+    let (f, top) = (round(freqs[chosen.index()]), freqs.iter().copied().map(round).max().unwrap());
+    match f {
+        _ if f >= 5000 || (f > 0 && f == top) => Verdict::Best,
+        1500.. => Verdict::Good,
+        500.. => Verdict::Inaccuracy,
+        100.. => Verdict::Mistake,
+        _ => Verdict::Blunder,
+    }
+}
+
+/// A frequency right at a limit reaches it, also after the chart arithmetic
+/// (class averages, what's left over for folding, remapping), which leaves
+/// 0.15 at 0.14999999: in a user's chart, and for every spot, hand and action
+/// of the built-in ones.
+#[test]
+fn limits_hold_through_the_chart_arithmetic() {
+    use PreAction::*;
+    let text = "[>UTG]\nraise: 77:0.15, KJo:0.05, A7o:0.01, 66:0.85\ncall: KJo:0.8, A7o:0.98\n";
+    let own = ChartSet::parse(text, 6).unwrap();
+    let verdict = |charts: &ChartSet, hole: &str, a: PreAction| {
+        grade(charts, &[decision(3, "UTG", ">UTG", a)], 3, cards(hole))[0].verdict.unwrap()
+    };
+    assert_eq!(verdict(&own, "7h 7c", Raise), Verdict::Good);
+    assert_eq!(verdict(&own, "Kh Jc", Raise), Verdict::Inaccuracy);
+    assert_eq!(verdict(&own, "Kh Jc", Fold), Verdict::Good);
+    assert_eq!(verdict(&own, "Ah 7c", Raise), Verdict::Mistake);
+    assert_eq!(verdict(&own, "Ah 7c", Fold), Verdict::Mistake);
+    assert_eq!(verdict(&own, "6h 6c", Fold), Verdict::Good);
+    let mut at_limits = 0;
+    for players in [2, 6, 9] {
+        let charts = ChartSet::builtin(players);
+        for key in charts.charts.keys() {
+            for class in 0..holdem::combo::NUM_CLASSES {
+                let (f, _) = charts.freqs(key, class, &first_in());
+                for a in PreAction::ALL {
+                    let x = (f[a.index()] as f64 * 10_000.0).round() as i64;
+                    at_limits += [100, 500, 1500].contains(&x) as usize;
+                    assert_eq!(verdict_of(&f, a), by_decimals(&f, a), "{players} {key} {class} {a:?} {f:?}");
+                    // What a chart never plays is 0, not a rounding error.
+                    assert!(f[a.index()] == 0.0 || f[a.index()] > FREQ_EPS, "{players} {key} {class} {f:?}");
+                }
+            }
+        }
+    }
+    assert!(at_limits > 500, "{at_limits} frequencies at a limit");
+}
+
+/// Grades saved one step too low at a limit are put right when read back;
+/// the others don't change, and ungraded decisions stay so.
+#[test]
+fn saved_grades_get_the_verdict_of_their_frequencies() {
+    let saved = |chart: Option<Freqs>, verdict| PreflopGrade {
+        decision: 0,
+        class: 0,
+        chosen: PreAction::Raise,
+        chart,
+        verdict,
+    };
+    let old = saved(Some([0.85, 0.0, 0.149_999_99, 0.0]), Some(Verdict::Inaccuracy));
+    assert_eq!(old.regraded().verdict, Some(Verdict::Good));
+    let fine = saved(Some([0.86, 0.0, 0.14, 0.0]), Some(Verdict::Inaccuracy));
+    assert_eq!(fine.clone().regraded(), fine);
+    assert_eq!(saved(None, None).regraded(), saved(None, None));
+}
+
 /// Grades survive a save (JSON) unchanged.
 #[test]
 fn grades_round_trip_through_json() {

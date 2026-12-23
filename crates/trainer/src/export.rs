@@ -380,7 +380,7 @@ fn node_markdown(
             hand.state.position_name(seat),
             mix_text(&node.labels, &range)
         );
-        if let Some(r) = &row {
+        if let Some(r) = row.as_ref().filter(|_| shows_cards(hand, seat, opts)) {
             let mix: Vec<f64> = r.mix.iter().map(|&x| x as f64).collect();
             let deviation = node.taken.is_some_and(|t| r.mix[t] < 0.1);
             let _ = writeln!(
@@ -399,7 +399,7 @@ fn node_markdown(
     }
     let class = COMBO_CLASS[combo] as usize;
     let classes = node.class_strategies(&s.board);
-    if let Some(c) = &classes[class] {
+    if let Some(c) = classes[class].as_ref().filter(|_| shows_cards(hand, seat, opts)) {
         let mix: Vec<f64> = c.freq.iter().map(|&x| x as f64).collect();
         let _ = writeln!(
             out,
@@ -487,6 +487,14 @@ fn street_markdown(
     }
 }
 
+/// Whether an export shows a player's cards: the hero's, those shown down,
+/// and with `reveal_cards` everyone's.
+fn shows_cards(hand: &LiveHand, seat: usize, opts: ExportOptions) -> bool {
+    seat == hand.hero
+        || opts.reveal_cards
+        || hand.settlement().is_some_and(|s| s.showdown) && !hand.state.folded[seat]
+}
+
 /// The preflop decisions against the charts: the hero's in full, and what
 /// the opponents who entered the pot did.
 fn preflop_markdown(out: &mut String, hand: &LiveHand, opts: ExportOptions) {
@@ -511,7 +519,7 @@ fn preflop_markdown(out: &mut String, hand: &LiveHand, opts: ExportOptions) {
             bb(d.pot),
             if d.to_call > 0 { format!(", {} to call", bb(d.to_call)) } else { String::new() }
         );
-        if !d.charted {
+        if !d.charted && d.verdict().is_none() {
             out.push_str(
                 "No chart covers this spot; the frequencies below are the rough rules the table plays by.\n",
             );
@@ -545,8 +553,8 @@ fn preflop_markdown(out: &mut String, hand: &LiveHand, opts: ExportOptions) {
                     d.node.labels[d.rng_pick(roll)]
                 );
             }
-            if d.charts_changed {
-                out.push_str("The charts changed since this was graded: the grade and the hand's mix are from the charts it was graded with, the range's from the current ones.\n");
+            if let Some(note) = d.charts_note() {
+                let _ = writeln!(out, "\n{note}");
             }
             if opts.class_strategies {
                 chart_classes(out, d);
@@ -559,7 +567,7 @@ fn preflop_markdown(out: &mut String, hand: &LiveHand, opts: ExportOptions) {
                 d.node.position,
                 mix_text(&d.node.labels, &d.node.range_strategy)
             );
-            if opts.reveal_cards {
+            if shows_cards(hand, d.seat(), opts) {
                 let mix: Vec<f64> = d.mix.iter().map(|&x| x as f64).collect();
                 let _ = writeln!(
                     out,
@@ -689,7 +697,15 @@ pub fn hand_markdown_with(hand: &LiveHand, cfg: &TrainerConfig, opts: ExportOpti
     let status = hand.review().map(|r| r.status());
     let streets: Vec<Arc<StreetSolve>> = hand.streets().unwrap_or_default();
     let Some(status) = status else {
-        out.push_str("\n## Solver review\n\nNo postflop play to review (the hand ended preflop or without the hero).\n");
+        let _ = writeln!(
+            out,
+            "\n## Solver review\n\n{}",
+            if hand.hero_saw_flop() {
+                "The solver review was off for this hand."
+            } else {
+                "No postflop play to review (the hand ended preflop or without the hero)."
+            }
+        );
         return out;
     };
     // Summary of the hero's graded decisions.
@@ -816,6 +832,8 @@ fn preflop_json(hand: &LiveHand, d: &LineDecision) -> Value {
         "history_index": d.history_index,
         "spot": d.key,
         "charted": d.charted,
+        // (Only known where the charts were saved with a grade.)
+        "charts_changed": d.grade.as_ref().map(|_| d.charts_changed),
         "line_before": d.before(&d.node.position),
         "pot_bb": d.pot as f64 / BB as f64,
         "to_call_bb": d.to_call as f64 / BB as f64,

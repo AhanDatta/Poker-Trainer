@@ -8,7 +8,7 @@
 
 use crate::fmt::{action_label, ActionContext};
 use crate::hand::LiveHand;
-use crate::preflop_grade::PreflopGrade;
+use crate::preflop_grade::{PreflopGrade, FREQ_EPS};
 use crate::review::Verdict;
 use crate::scoring::rng_action;
 use crate::study::{class_mix, PreflopNode};
@@ -36,13 +36,13 @@ pub struct LineDecision {
     pub to_call: Chips,
     /// Class of the hand actually held (grid index).
     pub class: usize,
-    /// The strategy for that hand over `node.actions`. For a graded
-    /// decision, the frequencies it was graded with.
+    /// The strategy for that hand over `node.actions`. For a decision with
+    /// a verdict, the frequencies it was graded with.
     pub mix: Vec<f32>,
     /// The hero's grade (`None` for the other players).
     pub grade: Option<PreflopGrade>,
-    /// The hero's hand was graded with other frequencies than the charts
-    /// have now (they were changed since).
+    /// The charts give the hero's hand other frequencies than when it was
+    /// graded, or cover a spot they didn't then (see [`Self::charts_note`]).
     pub charts_changed: bool,
 }
 
@@ -93,32 +93,64 @@ impl LineDecision {
     /// What a grade says about the charts' frequency of the choice, e.g.
     /// "the chart does this 30% of the time here (mostly: Call 1.5bb)".
     pub fn grade_text(&self) -> String {
-        let Some(f) = self.grade.as_ref().and_then(|g| g.chosen_freq()) else {
-            return "not graded: no chart covers this spot (only rough fallback rules)".into();
+        let Some(grade) = &self.grade else {
+            return "not graded (yet)".into();
+        };
+        let Some(f) = grade.chosen_freq() else {
+            return if self.charted {
+                "not graded: no chart covered this spot when the hand was played".into()
+            } else {
+                "not graded: no chart covers this spot (only rough fallback rules)".into()
+            };
         };
         let top = self.mix.iter().copied().fold(0.0f32, f32::max);
         let main = &self.node.labels[self.main_action()];
-        if f <= 0.0 {
+        if f < FREQ_EPS {
             format!("the chart never does this here ({main} instead)")
-        } else if f >= 0.995 {
+        } else if f > 1.0 - FREQ_EPS {
             "the chart always does this here".into()
-        } else if f < top - 1e-6 {
+        } else if f < top - FREQ_EPS {
             format!("the chart does this {} of the time here (mostly: {main})", freq_text(f))
-        } else if self.mix.iter().filter(|&&x| x >= top - 1e-6).count() > 1 {
+        } else if self.mix.iter().filter(|&&x| x >= top - FREQ_EPS).count() > 1 {
             format!("the chart does this {} of the time here, as often as anything else", freq_text(f))
         } else {
             format!("the chart does this {} of the time here, its main action", freq_text(f))
         }
     }
+
+    /// What to know when the charts changed since the decision was graded.
+    pub fn charts_note(&self) -> Option<&'static str> {
+        if !self.charts_changed {
+            return None;
+        }
+        Some(if self.verdict().is_none() {
+            "A chart covers this spot now; none did when the hand was played, so it wasn't graded."
+        } else if self.charted {
+            "The charts changed since this was graded: the grade and the hand's mix are from the charts it was graded with, the range's mix is from the current ones."
+        } else {
+            "The chart this was graded with is gone: the grade and the hand's mix are from it, the range's mix is from the rough fallback rules."
+        })
+    }
 }
 
-/// A frequency in whole percent, without rounding a rare action to 0%.
+/// A frequency in percent, with a decimal unless it's a whole one. It
+/// doesn't round up to a grade's limit (14.96% isn't 15%), and a rare action
+/// doesn't read as 0%.
 pub fn freq_text(f: f32) -> String {
-    let p = 100.0 * f;
-    if p > 0.0 && p < 0.5 {
-        "under 1%".into()
+    if f < FREQ_EPS {
+        return "0%".into();
+    }
+    if f < 0.01 - FREQ_EPS {
+        return "under 1%".into();
+    }
+    let mut tenths = (1000.0 * f as f64).round() as i64;
+    if [10, 50, 150, 500, 1000].contains(&tenths) && f < tenths as f32 / 1000.0 - FREQ_EPS {
+        tenths -= 1;
+    }
+    if tenths % 10 == 0 {
+        format!("{}%", tenths / 10)
     } else {
-        format!("{p:.0}%")
+        format!("{}.{}%", tenths / 10, tenths % 10)
     }
 }
 

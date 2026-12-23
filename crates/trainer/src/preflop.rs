@@ -222,7 +222,10 @@ impl ChartSet {
                         let allin = a[g].clamp(0.0, 1.0);
                         let raise = r[g].clamp(0.0, 1.0 - allin);
                         let call = c[g].clamp(0.0, 1.0 - allin - raise);
-                        [1.0 - allin - raise - call, call, raise, allin]
+                        // A hand that never folds shouldn't fold 1e-8 of
+                        // the time because of rounding.
+                        let fold = 1.0 - allin - raise - call;
+                        [if fold < 1e-6 { 0.0 } else { fold }, call, raise, allin]
                     })
                     .collect();
                 charts.insert(key, Chart { freqs });
