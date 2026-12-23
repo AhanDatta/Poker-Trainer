@@ -12,6 +12,7 @@ use egui::{vec2, Color32, RichText};
 use holdem::combo::{HandClass, NUM_CLASSES};
 use holdem::{Action, Card};
 use trainer::nodes::{class_fill, ClassStrategy, ComboRow, NodeHands};
+use trainer::study::PreflopNode;
 
 /// What the grid shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -345,6 +346,133 @@ pub fn combo_detail(ui: &mut egui::Ui, d: &NodeData, row: &ComboRow, id: &str) {
         });
         action_table(ui, &format!("combo-{id}-{}", row.combo), d, &row.mix, &row.ev, &[]);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Preflop charts: frequencies per hand class, no EVs
+
+pub fn chart_color(n: &PreflopNode, a: usize) -> Color32 {
+    theme::action_color(&n.actions, a)
+}
+
+/// A chart decision's grid: each hand's mix, as high as the share of it
+/// still in the range.
+pub fn chart_cells(n: &PreflopNode) -> Vec<GridCell> {
+    n.grid
+        .iter()
+        .map(|c| match c {
+            Some(c) => GridCell {
+                fill: c.weight,
+                mix: c.strategy.iter().enumerate().map(|(a, &f)| (f, chart_color(n, a))).collect(),
+                solid: None,
+                sub: None,
+            },
+            None => GridCell::default(),
+        })
+        .collect()
+}
+
+/// Number of combos in a chart decision's range.
+pub fn chart_combos(n: &PreflopNode) -> f64 {
+    n.grid
+        .iter()
+        .enumerate()
+        .filter_map(|(g, c)| {
+            Some(c.as_ref()?.weight as f64 * HandClass::from_grid_index(g).num_combos() as f64)
+        })
+        .sum()
+}
+
+/// Grid tooltip for a hand at a chart decision.
+pub fn chart_tooltip(ui: &mut egui::Ui, n: &PreflopNode, class: usize) {
+    let name = HandClass::from_grid_index(class).to_string();
+    match &n.grid[class] {
+        Some(c) => {
+            ui.label(
+                RichText::new(format!("{name}: {} in range", widgets::share_pct(c.weight as f64))).strong(),
+            );
+            for (a, l) in n.labels.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    widgets::swatch(ui, chart_color(n, a));
+                    ui.label(format!("{l}: {:.0}%", 100.0 * c.strategy[a]));
+                });
+            }
+        }
+        None => {
+            ui.label(format!("{name} isn't in the range here."));
+        }
+    }
+}
+
+/// Under a chart decision's grid: the whole range's mix, as
+/// [`range_summary`] shows a solved one.
+pub fn chart_summary(ui: &mut egui::Ui, n: &PreflopNode, width: f32) {
+    let segs: Vec<(f32, Color32)> =
+        n.range_strategy.iter().enumerate().map(|(a, &f)| (f as f32, chart_color(n, a))).collect();
+    widgets::mix_bar(ui, &segs, vec2(width.min(ui.available_width()), 16.0));
+    ui.horizontal_wrapped(|ui| {
+        for (a, l) in n.labels.iter().enumerate() {
+            widgets::swatch(ui, chart_color(n, a));
+            ui.label(RichText::new(format!("{l} {:.1}%", 100.0 * n.range_strategy[a])).strong());
+            ui.add_space(8.0);
+        }
+    });
+    let combos = chart_combos(n);
+    ui.label(widgets::small_weak(format!(
+        "Whole range {combos:.0} combos ({:.1}% of hands) · a cell's colored height = share of the hand in range",
+        100.0 * combos / holdem::combo::NUM_COMBOS as f64
+    )));
+}
+
+/// Rows of action | bar | frequency for one hand at a chart decision:
+/// the main action starred, `taken` in gold with an arrow.
+pub fn chart_table(ui: &mut egui::Ui, id: &str, n: &PreflopNode, mix: &[f32], taken: Option<(usize, &str)>) {
+    let top = mix.iter().copied().fold(0.0f32, f32::max);
+    egui::Grid::new(id).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+        for (a, l) in n.labels.iter().enumerate() {
+            let mark = taken.filter(|t| t.0 == a).map(|t| t.1);
+            let color = if mark.is_some() { theme::GOLD } else { theme::TEXT };
+            let row = ui.horizontal(|ui| {
+                widgets::swatch(ui, chart_color(n, a));
+                let text = RichText::new(l).color(color);
+                ui.label(if mark.is_some() { text.strong() } else { text });
+            });
+            if let Some(m) = mark {
+                row.response.on_hover_text(m);
+            }
+            widgets::frac_bar(ui, mix[a], chart_color(n, a), vec2(64.0, 12.0));
+            ui.label(RichText::new(format!("{:5.1}%", 100.0 * mix[a])).monospace().color(color));
+            let mut marks = String::new();
+            if mix[a] >= top - 1e-6 {
+                marks.push('★');
+            }
+            if mark.is_some() {
+                marks.push_str(" ⬅");
+            }
+            ui.label(RichText::new(marks).color(color));
+            ui.end_row();
+        }
+    });
+}
+
+/// The selected hand at a chart decision (charts play every combo of a
+/// hand alike).
+pub fn chart_class_panel(ui: &mut egui::Ui, n: &PreflopNode, class: usize) {
+    let hand = HandClass::from_grid_index(class);
+    let Some(c) = &n.grid[class] else {
+        ui.label(widgets::weak(format!("{hand} isn't in {}'s range here.", n.position)));
+        return;
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(hand.to_string()).size(18.0).strong());
+        ui.label(widgets::weak(format!(
+            "{} of its {} combos in {}'s range",
+            widgets::share_pct(c.weight as f64),
+            hand.num_combos(),
+            n.position
+        )));
+    });
+    chart_table(ui, &format!("chart-class-{class}"), n, &c.strategy, None);
 }
 
 /// Legend for a strategy grid.

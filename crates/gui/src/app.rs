@@ -1,6 +1,6 @@
 //! Application state, navigation, the top bar and keyboard shortcuts.
 
-use crate::review::ReviewState;
+use crate::review::{reviewable, ReviewState};
 use crate::setup::SetupItem;
 use crate::sizes::SizesEditor;
 use crate::study::StudyState;
@@ -199,13 +199,13 @@ impl App {
             Some(i) => self.session.history.get(i),
         };
         match hand {
-            Some(h) if !h.is_finished() => self.flash("Finish the hand first, then open the solver review."),
-            Some(h) if h.review().is_some() => {
+            Some(h) if !h.is_finished() => self.flash("Finish the hand first, then open its review."),
+            Some(h) if reviewable(h) => {
                 let id = h.id;
                 self.review.open(target, id);
                 self.goto(Screen::Review);
             }
-            Some(_) => self.flash("Nothing to review: the hand ended before the flop."),
+            Some(_) => self.flash("Nothing to review: you made no decisions in this hand."),
             None => self.flash("No hand to review yet."),
         }
     }
@@ -482,12 +482,12 @@ impl App {
             Screen::Review => {
                 if self.review.hand_id.is_some() && self.review_hand().is_some() {
                     self.goto(Screen::Review);
-                } else if self.current().is_some_and(|h| h.is_finished() && h.review().is_some()) {
+                } else if self.current().is_some_and(reviewable) {
                     self.open_review(None);
-                } else if let Some(i) = self.session.history.iter().rposition(|h| h.review().is_some()) {
+                } else if let Some(i) = self.session.history.iter().rposition(reviewable) {
                     self.open_review(Some(i));
                 } else {
-                    self.flash("No reviewed hands yet: hands that reach the flop get a solver review.");
+                    self.flash("No finished hands to review yet: play one first.");
                 }
             }
             Screen::Study => self.open_study(),
@@ -506,30 +506,66 @@ impl App {
             ui.label(RichText::new(format!("{} review(s) solving", st.reviews_pending)).color(theme::WARN));
             ui.spinner();
         }
+        let net = widgets::signed_bb(st.net_chips);
+        let hands = format!("Hands {} · net", st.hands);
         // Percentages of a handful of decisions say little: show them once
         // there are a few, the frequency score once it means something.
-        if let Some(r) = self.session.report().filter(|r| r.decisions >= crate::score::MIN_SCORE_DECISIONS) {
-            ui.label(format!("Freq score {:.0}", r.calibration.score()))
+        let solver_grades = if st.decisions >= crate::score::MIN_TOPBAR_DECISIONS {
+            let short = format!("Graded {} · {:.0}% good", st.decisions, 100.0 * st.accuracy());
+            vec![format!("{short} · avg loss {:.1}% pot", st.avg_loss_pct()), short]
+        } else if st.decisions > 0 {
+            vec![format!("Graded {}", st.decisions)]
+        } else {
+            Vec::new()
+        };
+        // Preflop grades have no EV: they're counted apart.
+        let preflop_grades = (st.preflop_decisions >= crate::score::MIN_TOPBAR_DECISIONS)
+            .then(|| format!("Preflop {:.0}% good ·", 100.0 * st.preflop_accuracy()));
+        let score = self
+            .session
+            .report()
+            .filter(|r| r.decisions >= crate::score::MIN_SCORE_DECISIONS)
+            .map(|r| format!("Freq score {:.0}", r.calibration.score()));
+        // A narrow window has no room for all of it next to the tabs: what
+        // doesn't fit stays in the Score tab.
+        let gap = ui.spacing().item_spacing.x;
+        let mut free = ui.available_width() - gap;
+        let mut fits = |options: Vec<String>| -> Option<String> {
+            options.into_iter().find(|t| {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let w = ui.painter().layout_no_wrap(t.clone(), font, theme::TEXT).size().x + gap;
+                let ok = w <= free;
+                if ok {
+                    free -= w;
+                }
+                ok
+            })
+        };
+        fits(vec![net.clone()]);
+        fits(vec![hands.clone()]);
+        let solver_grades = fits(solver_grades);
+        let preflop_grades = fits(Vec::from_iter(preflop_grades));
+        let score = fits(Vec::from_iter(score));
+        if let Some(text) = score {
+            ui.label(text)
                 .on_hover_text("How closely your action frequencies match the solver's (Score tab).");
         }
-        if st.decisions >= crate::score::MIN_TOPBAR_DECISIONS {
-            ui.label(widgets::weak(format!(
-                "Graded {} · {:.0}% good · avg loss {:.1}% pot",
-                st.decisions,
-                100.0 * st.accuracy(),
-                st.avg_loss_pct()
-            )))
-            .on_hover_text(
-                "Good = graded Best or Good. Loss = EV given up versus the best action, in % of the pot.",
-            );
-        } else if st.decisions > 0 {
-            ui.label(widgets::weak(format!("Graded {}", st.decisions)))
-                .on_hover_text("Accuracy shows after a few more graded decisions.");
+        if let Some(text) = solver_grades {
+            ui.label(widgets::weak(text)).on_hover_text(if st.decisions >= crate::score::MIN_TOPBAR_DECISIONS {
+                "Your decisions graded by the solver. Good = graded Best or Good. Loss = EV given up versus the best action, in % of the pot."
+            } else {
+                "Accuracy shows after a few more graded decisions."
+            });
         }
-        ui.label(
-            RichText::new(widgets::signed_bb(st.net_chips)).color(theme::net_color(st.net_chips)).strong(),
-        );
-        ui.label(widgets::weak(format!("Hands {} · net", st.hands)));
+        // (Left of the solver's: this layout runs right to left.)
+        if let Some(text) = preflop_grades {
+            ui.label(widgets::weak(text)).on_hover_text(format!(
+                "{} of your preflop decisions graded against the charts: good = Best or Good (the chart plays your action at least 15% of the time, or it's its main one).",
+                st.preflop_decisions
+            ));
+        }
+        ui.label(RichText::new(net).color(theme::net_color(st.net_chips)).strong());
+        ui.label(widgets::weak(hands));
     }
 
     fn show_toast(&mut self, ctx: &egui::Context) {
@@ -599,7 +635,7 @@ fn show_help(app: &mut App, ctx: &egui::Context) {
                 "At the table",
                 &[
                     "F fold · C or X check/call · 1-9 bet/raise sizes from the menu · A largest raise (or click the buttons)",
-                    "N or Enter next hand · R solver review (after the hand) · H history · G frequency score · S or Esc settings",
+                    "N or Enter next hand · R review (after the hand) · H history · G frequency score · S or Esc settings",
                     "RNG nn: a random number 0-99 for mixing (low numbers: the most aggressive option).",
                 ],
             );
@@ -610,17 +646,26 @@ fn show_help(app: &mut App, ctx: &egui::Context) {
                     "⬆/⬇ previous/next decision on the line (yours and your opponents') · M next mistake · V switch GTO / villain's-actual-range solves",
                     "Click a hand in the grid to see each of its combos: their mix and the EV of every action.",
                     "The grid, the whole-range bar and the combo table all come from the same solver numbers: a cell's colored height is the share of its combos still in the range, so the picture adds up to the range totals.",
+                    "Preflop decisions come first on the line: the grid shows the chart's mix for the range that gets there. They're there as soon as the hand is over, also when it ended preflop.",
                     "Export copies or saves the hand history with the setup and the solver's view of every decision, to share with a coach or an AI.",
                     "Explore in Study opens the street's solve in study mode at that decision, to click through lines the hand didn't take.",
                 ],
             );
             block(
                 ui,
-                "Grades (EV lost vs. the best action, as % of the pot)",
+                "Postflop grades (EV lost vs. the best action, as % of the pot)",
                 &[
                     "✔ Best ≤1% · ✔ Good ≤3% · ?! Inaccuracy ≤6% · ? Mistake ≤12% · ?? Blunder >12%",
                     "The frequency score (G) checks how often you take each option against the solver's mixes.",
                     "EV is measured from the decision onwards: folding is worth 0.",
+                ],
+            );
+            block(
+                ui,
+                "Preflop grades (how often the chart plays your action with your hand)",
+                &[
+                    "✔ Best: its main action, or at least 50% · ✔ Good ≥15% · ?! Inaccuracy ≥5% · ? Mistake ≥1% · ?? Blunder <1%",
+                    "Charts have no EVs, so these say nothing about cost and are counted apart from the solver's grades. Spots no chart covers aren't graded.",
                 ],
             );
             block(

@@ -105,8 +105,49 @@ const VERDICTS: [Verdict; 5] =
     [Verdict::Best, Verdict::Good, Verdict::Inaccuracy, Verdict::Mistake, Verdict::Blunder];
 
 /// Grade counts: a bar and a legend.
-fn grades(ui: &mut egui::Ui, st: &Stats) {
-    widgets::section(ui, "Your grades", |ui| {
+fn verdict_counts(ui: &mut egui::Ui, count: impl Fn(Verdict) -> usize) {
+    let segs: Vec<(f32, Color32)> =
+        VERDICTS.iter().map(|&v| (count(v) as f32, theme::verdict_color(v))).filter(|s| s.0 > 0.0).collect();
+    let w = ui.available_width().min(620.0);
+    widgets::mix_bar(ui, &segs, egui::vec2(w, 16.0));
+    ui.horizontal_wrapped(|ui| {
+        for v in VERDICTS {
+            ui.label(
+                RichText::new(format!("{} {} {}", v.symbol(), v.label(), count(v)))
+                    .color(theme::verdict_color(v)),
+            );
+            ui.add_space(6.0);
+        }
+    });
+}
+
+/// The preflop grades: against the charts, so without EV, and apart from
+/// the solver's.
+fn preflop(ui: &mut egui::Ui, st: &Stats) {
+    widgets::section(ui, "Your preflop grades (against the charts)", |ui| {
+        ui.set_width(ui.available_width());
+        if st.preflop_decisions == 0 {
+            ui.label("No graded decisions yet.");
+            ui.label(widgets::weak(
+                "Every preflop decision at a spot the charts cover is graded when the hand is over, by how often the chart plays your action with your hand: Best (its main action, or at least 50%), Good (≥15%), Inaccuracy (≥5%), Mistake (≥1%), Blunder (less).",
+            ));
+            return;
+        }
+        verdict_counts(ui, |v| st.preflop_verdicts.get(&v).copied().unwrap_or(0));
+        ui.label(format!(
+            "{} · {:.0}% Best or Good.",
+            decisions(st.preflop_decisions),
+            100.0 * st.preflop_accuracy()
+        ));
+        ui.label(widgets::weak(
+            "Frequencies, not EV: these don't count in the average loss or the frequency score.",
+        ));
+    });
+}
+
+/// The solver's grades.
+fn postflop(ui: &mut egui::Ui, st: &Stats) {
+    widgets::section(ui, "Your postflop grades (against the solver)", |ui| {
         ui.set_width(ui.available_width());
         if st.decisions == 0 {
             ui.label("No graded decisions yet.");
@@ -115,23 +156,7 @@ fn grades(ui: &mut egui::Ui, st: &Stats) {
             ));
             return;
         }
-        let count = |v: Verdict| st.verdicts.get(&v).copied().unwrap_or(0);
-        let segs: Vec<(f32, Color32)> = VERDICTS
-            .iter()
-            .map(|&v| (count(v) as f32, theme::verdict_color(v)))
-            .filter(|s| s.0 > 0.0)
-            .collect();
-        let w = ui.available_width().min(620.0);
-        widgets::mix_bar(ui, &segs, egui::vec2(w, 16.0));
-        ui.horizontal_wrapped(|ui| {
-            for v in VERDICTS {
-                ui.label(
-                    RichText::new(format!("{} {} {}", v.symbol(), v.label(), count(v)))
-                        .color(theme::verdict_color(v)),
-                );
-                ui.add_space(6.0);
-            }
-        });
+        verdict_counts(ui, |v| st.verdicts.get(&v).copied().unwrap_or(0));
         ui.label(format!(
             "{} in {} hand{} · {:.0}% Best or Good · on average you gave up {:.1}% of the pot per decision.",
             decisions(st.decisions),
@@ -289,7 +314,10 @@ pub fn show_score(app: &mut App, ctx: &egui::Context) {
 fn score_body(app: &App, ui: &mut egui::Ui) {
     ui.heading("How you're doing");
     ui.add_space(6.0);
-    grades(ui, &app.session.stats());
+    let st = app.session.stats();
+    preflop(ui, &st);
+    ui.add_space(8.0);
+    postflop(ui, &st);
     ui.add_space(8.0);
     match app.session.report() {
         Some(r) if r.decisions >= MIN_SCORE_DECISIONS => {

@@ -13,7 +13,9 @@
 
 use crate::config::{FlopMode, SolverSettings, TrainerConfig};
 use crate::fmt::{action_label, ActionContext, BB};
-use crate::preflop::{availability, chart_policy, line_range, spot_key, ChartSet, PreAction, PreDecision};
+use crate::preflop::{
+    availability, chart_policy, line_range, spot_key, ChartSet, Freqs, PreAction, PreDecision,
+};
 use crate::review::{
     class_grid, hu_config, multi_config, postflop_order_n, run_hu, run_multi, ClassCell, SolveSink, CANCELLED,
 };
@@ -103,11 +105,14 @@ fn fraction(now: &[f32], root: &[f32]) -> f64 {
 // ---------------------------------------------------------------------------
 // Preflop
 
-/// A preflop decision in study mode.
-#[derive(Clone, Debug)]
+/// What the charts do at a preflop decision, for the range that gets there
+/// (in study mode, and in the review of a hand's preflop line).
+#[derive(Clone, Debug, PartialEq)]
 pub struct PreflopNode {
     pub seat: usize,
     pub position: String,
+    /// The charts' names of `actions` (passive to aggressive).
+    pub choices: Vec<PreAction>,
     pub actions: Vec<Action>,
     pub labels: Vec<String>,
     /// Chart mix per class over `actions` (grid order); `weight` is the
@@ -116,6 +121,62 @@ pub struct PreflopNode {
     pub grid: Vec<Option<ClassCell>>,
     /// Frequency of each action over the seat's whole range.
     pub range_strategy: Vec<f64>,
+}
+
+impl PreflopNode {
+    /// The charts' strategy at decision `d`, reached after `before`;
+    /// `ctx` labels the actions.
+    pub(crate) fn at(
+        charts: &ChartSet,
+        before: &[PreDecision],
+        d: &PreDecision,
+        ctx: &ActionContext,
+    ) -> PreflopNode {
+        let freqs = chart_policy(charts, d);
+        let (choices, actions): (Vec<PreAction>, Vec<Action>) =
+            PreAction::ALL.into_iter().filter_map(|a| Some((a, d.avail.concrete(a)?))).unzip();
+        let labels = actions.iter().map(|&a| action_label(a, ctx)).collect();
+        let class_w = line_range(before, d.seat, |x| chart_policy(charts, x)).0.class_weights();
+        let mut grid = Vec::with_capacity(NUM_CLASSES);
+        let mut total = vec![0f64; choices.len()];
+        let mut mass = 0f64;
+        for (g, &w) in class_w.iter().enumerate() {
+            if w <= 0.0 {
+                grid.push(None);
+                continue;
+            }
+            let strategy = class_mix(&freqs[g], &choices);
+            let combos = HandClass::from_grid_index(g).num_combos() as f64 * w as f64;
+            for (t, &x) in total.iter_mut().zip(&strategy) {
+                *t += combos * x as f64;
+            }
+            mass += combos;
+            grid.push(Some(ClassCell { weight: w, strategy }));
+        }
+        let range_strategy = total.iter().map(|t| if mass > 0.0 { t / mass } else { 0.0 }).collect();
+        PreflopNode {
+            seat: d.seat,
+            position: d.position.clone(),
+            choices,
+            actions,
+            labels,
+            grid,
+            range_strategy,
+        }
+    }
+}
+
+/// One hand class's chart frequencies over `choices`, adding up to 1.
+pub(crate) fn class_mix(freqs: &Freqs, choices: &[PreAction]) -> Vec<f32> {
+    let raw: Vec<f32> = choices.iter().map(|a| freqs[a.index()]).collect();
+    let sum: f32 = raw.iter().sum();
+    if sum > 0.0 {
+        raw.iter().map(|x| x / sum).collect()
+    } else {
+        let mut s = vec![0.0; choices.len()];
+        s[0] = 1.0;
+        s
+    }
 }
 
 /// Where the preflop line stands.
@@ -202,42 +263,11 @@ impl PreflopNav {
         let d = PreDecision {
             seat: p,
             key: spot_key(&self.decisions, &position),
-            position: position.clone(),
-            avail: avail.clone(),
+            position,
+            avail,
             action: PreAction::Fold,
         };
-        let freqs = chart_policy(&self.settings.charts, &d);
-        let abs: Vec<PreAction> = PreAction::ALL.into_iter().filter(|&a| avail.has(a)).collect();
-        let actions: Vec<Action> = abs.iter().filter_map(|&a| avail.concrete(a)).collect();
-        let ctx = self.context(p);
-        let labels = actions.iter().map(|&a| action_label(a, &ctx)).collect();
-        let class_w = self.range_of(p).class_weights();
-        let mut grid = Vec::with_capacity(NUM_CLASSES);
-        let mut total = vec![0f64; abs.len()];
-        let mut mass = 0f64;
-        for (g, &w) in class_w.iter().enumerate() {
-            if w <= 0.0 {
-                grid.push(None);
-                continue;
-            }
-            let raw: Vec<f32> = abs.iter().map(|a| freqs[g][a.index()]).collect();
-            let sum: f32 = raw.iter().sum();
-            let strategy: Vec<f32> = if sum > 0.0 {
-                raw.iter().map(|x| x / sum).collect()
-            } else {
-                let mut s = vec![0.0; abs.len()];
-                s[0] = 1.0;
-                s
-            };
-            let combos = HandClass::from_grid_index(g).num_combos() as f64 * w as f64;
-            for (t, &x) in total.iter_mut().zip(&strategy) {
-                *t += combos * x as f64;
-            }
-            mass += combos;
-            grid.push(Some(ClassCell { weight: w, strategy }));
-        }
-        let range_strategy = total.iter().map(|t| if mass > 0.0 { t / mass } else { 0.0 }).collect();
-        Some(PreflopNode { seat: p, position, actions, labels, grid, range_strategy })
+        Some(PreflopNode::at(&self.settings.charts, &self.decisions, &d, &self.context(p)))
     }
 
     fn record(&mut self, a: Action) -> Result<(), String> {

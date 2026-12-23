@@ -189,6 +189,28 @@ impl StudyState {
         Ok((st, warning))
     }
 
+    /// The charts after `actions` from the start of the hand, with `class`
+    /// selected. A line that can't be followed stops early with a warning.
+    pub fn from_preflop(
+        settings: Arc<StudySettings>,
+        class: usize,
+        actions: &[Action],
+    ) -> (StudyState, Option<String>) {
+        let mut st = StudyState::new(settings);
+        st.cursor = class;
+        for (i, a) in actions.iter().enumerate() {
+            match st.actions().iter().position(|x| x == a) {
+                Some(k) => st.take(k),
+                None => {
+                    let w =
+                        format!("Study mode couldn't follow the hand's preflop line past action {}.", i + 1);
+                    return (st, Some(w));
+                }
+            }
+        }
+        (st, None)
+    }
+
     /// Whether a solve is running.
     pub fn busy(&self) -> bool {
         matches!(&self.phase, Phase::Postflop(p) if matches!(p.pos, StudyPos::Solving(_) | StudyPos::Loading))
@@ -764,23 +786,7 @@ fn preflop(st: &mut StudyState, ctx: &egui::Context) {
         view_tabs(ui, &mut st.view, &players, false);
         let (mut cells, mut title) = match (st.view, &node) {
             (GridView::Strategy, Some(node)) => (
-                node.grid
-                    .iter()
-                    .map(|c| match c {
-                        Some(c) => widgets::GridCell {
-                            fill: c.weight,
-                            mix: c
-                                .strategy
-                                .iter()
-                                .enumerate()
-                                .map(|(a, &w)| (w, theme::action_color(&node.actions, a)))
-                                .collect(),
-                            solid: None,
-                            sub: None,
-                        },
-                        None => widgets::GridCell::default(),
-                    })
-                    .collect::<Vec<_>>(),
+                strategy::chart_cells(node),
                 format!(
                     "{} to act · chart mix per hand (colored height = share still in range)",
                     node.position

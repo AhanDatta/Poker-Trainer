@@ -7,7 +7,9 @@
 //!   and grades every hero decision.
 //! * [`ai`] / [`profiles`] implement the opponent styles.
 //! * [`preflop`] holds the preflop charts and abstract preflop actions.
-//! * [`preflop_grade`] grades the hero's preflop decisions against the charts.
+//! * [`preflop_grade`] grades the hero's preflop decisions against the charts;
+//!   [`preflop_line`] is a hand's preflop line with what the charts do at each
+//!   decision.
 //! * [`export`] writes one hand for people (Markdown, JSON); [`csv_export`]
 //!   writes saved sessions as CSV.
 //! * [`study`] is the solver study mode (browse charts and solutions).
@@ -26,6 +28,7 @@ pub mod nodes;
 pub mod population;
 pub mod preflop;
 pub mod preflop_grade;
+pub mod preflop_line;
 pub mod profiles;
 pub mod review;
 pub mod save;

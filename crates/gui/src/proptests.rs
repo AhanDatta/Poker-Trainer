@@ -2,7 +2,7 @@
 //! keys and colors, grid hit-testing, random cards, range text and class
 //! indices.
 
-use crate::review::{next_mistake, CoachItem};
+use crate::review::{next_mistake, CoachItem, Sel};
 use crate::strategy::{class_of, ev_cells, ev_spread, valid_class};
 use crate::study::{random_cards, range_text};
 use crate::table::{board_cards, table_layout, SeatLayout, BET_SIZE, DEALER_SIZE};
@@ -335,20 +335,23 @@ proptest! {
     #[test]
     fn next_mistake_cycles(verdicts in prop::collection::vec(0u8..5, 0..10), start in prop::option::of(0usize..12)) {
         let all = [Verdict::Best, Verdict::Good, Verdict::Inaccuracy, Verdict::Mistake, Verdict::Blunder];
+        // The first two are preflop decisions.
+        let sel = |k: usize| if k < 2 { Sel::Preflop(k) } else { Sel::Street(k / 3, k % 3) };
         let items: Vec<CoachItem> = verdicts
             .iter()
             .enumerate()
             .map(|(k, &v)| CoachItem {
-                sel: (k / 3, k % 3),
+                sel: sel(k),
                 street: holdem::Street::Flop,
                 label: format!("a{k}"),
                 verdict: all[v as usize],
                 loss: 0.0,
                 loss_pct: 0.0,
+                chart: (k < 2).then_some(0.1),
             })
             .collect();
-        let bad: Vec<(usize, usize)> = items.iter().filter(|i| i.verdict >= Verdict::Inaccuracy).map(|i| i.sel).collect();
-        let cur = start.map(|k| (k / 3, k % 3));
+        let bad: Vec<Sel> = items.iter().filter(|i| i.verdict >= Verdict::Inaccuracy).map(|i| i.sel).collect();
+        let cur = start.map(sel);
         let first = next_mistake(&items, cur);
         if bad.is_empty() {
             prop_assert_eq!(first, None);
@@ -363,7 +366,7 @@ proptest! {
             expect.sort();
             prop_assert_eq!(sorted, expect, "each mistake once");
             prop_assert_eq!(next_mistake(&items, seen.last().copied()), Some(seen[0]), "wraps around");
-            if !bad.contains(&cur.unwrap_or((99, 99))) {
+            if !bad.contains(&cur.unwrap_or(Sel::Street(99, 99))) {
                 prop_assert_eq!(seen[0], bad[0], "starts with the worst");
             }
         }

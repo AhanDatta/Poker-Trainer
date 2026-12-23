@@ -1,8 +1,8 @@
 //! Property-based tests for hand exports: random hands (2 to 9 players,
 //! random hero actions, so hands end preflop, go all-in early or reach
 //! multiway pots) export at any point, mid-hand, mid-review or reviewed,
-//! as valid JSON and Markdown whose history, amounts and result match the
-//! hand.
+//! as valid JSON and Markdown whose history, amounts, preflop grades and
+//! result match the hand.
 
 #![allow(clippy::field_reassign_with_default)]
 
@@ -13,6 +13,7 @@ use rand::{Rng, SeedableRng};
 use std::time::{Duration, Instant};
 use trainer::export::{hand_json, hand_markdown, hand_markdown_with, ExportOptions};
 use trainer::fmt::BB;
+use trainer::preflop_line::preflop_line;
 use trainer::{LiveHand, Session, StepResult, TrainerConfig};
 
 fn config(seed: u64, players: usize) -> TrainerConfig {
@@ -47,6 +48,58 @@ fn action_lines(md: &str) -> Vec<&str> {
                 && !l.contains(" shows ")
         })
         .collect()
+}
+
+/// Checks the preflop part of both exports against the hand's preflop line
+/// and grades.
+fn check_preflop(
+    hand: &LiveHand,
+    json: &serde_json::Value,
+    md: &str,
+    opts: ExportOptions,
+) -> Result<(), TestCaseError> {
+    let line = preflop_line(hand);
+    let rows = json["preflop"].as_array().unwrap();
+    prop_assert_eq!(rows.len(), line.len());
+    prop_assert_eq!(line.len(), hand.state.history.iter().filter(|r| r.street == Street::Preflop).count());
+    let mut grades = Vec::new();
+    for (row, d) in rows.iter().zip(&line) {
+        let rec = &hand.state.history[row["history_index"].as_u64().unwrap() as usize];
+        prop_assert_eq!(row["seat"].as_u64(), Some(rec.player as u64));
+        prop_assert!((row["pot_bb"].as_f64().unwrap() * BB as f64 - rec.pot_before as f64).abs() < 1e-6);
+        let taken = d.taken.expect("the action is one of the table's");
+        prop_assert_eq!(d.node.actions[taken], rec.action);
+        prop_assert_eq!(row["taken"].as_str(), Some(&*d.node.labels[taken]));
+        for mix in [&row["mix"], &row["range_strategy"]] {
+            let sum: f64 = mix.as_object().unwrap().values().map(|v| v.as_f64().unwrap()).sum();
+            prop_assert!((sum - 1.0).abs() < 1e-3, "{} adds up to {}", mix, sum);
+        }
+        if !row["grade"].is_null() {
+            prop_assert_eq!(rec.player, hand.hero, "only the hero is graded");
+            grades.push(row["grade"]["verdict"].clone());
+        }
+    }
+    let want: Vec<_> = hand.preflop_grades().iter().map(|g| serde_json::json!(g.verdict)).collect();
+    prop_assert_eq!(&grades, &want, "the hand's grades, in line order");
+
+    // Markdown: the hero's decisions and the opponents' that aren't folds.
+    let section = md.split("\n## Preflop — against the charts\n").nth(1);
+    let section = section.map_or("", |s| s.split("\n## ").next().unwrap());
+    let shown =
+        line.iter().filter(|d| d.seat() == hand.hero || d.node.actions[d.taken.unwrap()] != Action::Fold);
+    let texts: Vec<String> = shown
+        .map(|d| match d.verdict() {
+            Some(v) => format!("chose **{}** — {} {}: {}", d.label(), v.symbol(), v.label(), d.grade_text()),
+            None => format!("chose **{}**", d.label()),
+        })
+        .collect();
+    let blocks: Vec<&str> = section.split("\n#### ").skip(1).collect();
+    prop_assert_eq!(blocks.len(), texts.len(), "one block per decision shown:\n{}", section);
+    for (b, t) in blocks.iter().zip(&texts) {
+        prop_assert!(b.contains(t.as_str()), "{:?} in\n{}", t, b);
+    }
+    prop_assert!(opts.reveal_cards || !section.contains("actual hand"), "{}", section);
+    Ok(())
 }
 
 /// Checks both exports of a hand against the hand itself.
@@ -87,6 +140,7 @@ fn check(hand: &LiveHand, cfg: &TrainerConfig) -> Result<(), TestCaseError> {
             let want = format!("Result for Hero: {sign}{}", trainer::fmt::bb(net.abs()));
             prop_assert!(md.contains(&want), "{} in\n{}", want, md);
         }
+        check_preflop(hand, &json, &md, opts)?;
         if !opts.reveal_cards {
             prop_assert!(!md.contains("revealed for review"));
         }

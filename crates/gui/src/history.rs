@@ -1,6 +1,7 @@
 //! Finished hands: results, grades, open the review, export.
 
 use crate::app::{App, Screen};
+use crate::review::reviewable;
 use crate::{theme, widgets};
 use egui::{vec2, Color32, Key, RichText, Sense, UiBuilder};
 use holdem::Street;
@@ -20,7 +21,10 @@ impl HistoryFilter {
         if self.position.as_deref().is_some_and(|p| p != h.state.position_name(h.hero)) {
             return false;
         }
-        !self.mistakes_only || hand_grades(h).iter().any(|g| g.verdict >= Verdict::Inaccuracy)
+        let bad = |v: Verdict| v >= Verdict::Inaccuracy;
+        !self.mistakes_only
+            || h.preflop_grades().iter().filter_map(|g| g.verdict).any(bad)
+            || solver_grades(h).iter().any(|g| bad(g.verdict))
     }
 }
 
@@ -30,14 +34,43 @@ pub struct Grade {
     pub street: Street,
     pub label: String,
     pub verdict: Verdict,
-    /// EV given up (chips) and as a share of the pot (%).
+    /// EV given up (chips) and as a share of the pot (%); 0 for preflop
+    /// decisions, whose grades have no EV.
     pub loss: f32,
     pub loss_pct: f32,
+    /// Preflop decisions: how often the chart plays the hero's action.
+    pub chart: Option<f32>,
 }
 
-/// The hero's grades in a hand, in line order: the GTO solve's when there
-/// is one (as the session stats count them), else the other.
+/// The hero's preflop grades, against the charts (spots without a chart
+/// have none).
+pub fn preflop_grades(h: &LiveHand) -> Vec<Grade> {
+    h.preflop_grades()
+        .iter()
+        .filter_map(|g| {
+            Some(Grade {
+                street: Street::Preflop,
+                label: trainer::preflop_line::grade_label(h, g),
+                verdict: g.verdict?,
+                loss: 0.0,
+                loss_pct: 0.0,
+                chart: Some(g.chosen_freq()?),
+            })
+        })
+        .collect()
+}
+
+/// The hero's grades in a hand, in line order: preflop against the charts,
+/// then [`solver_grades`].
 pub fn hand_grades(h: &LiveHand) -> Vec<Grade> {
+    let mut v = preflop_grades(h);
+    v.extend(solver_grades(h));
+    v
+}
+
+/// The hero's postflop grades: the GTO solve's when there is one (as the
+/// session stats count them), else the other.
+pub fn solver_grades(h: &LiveHand) -> Vec<Grade> {
     let Some(r) = h.review() else { return Vec::new() };
     r.with_status(|st| {
         let v = if st.decisions.iter().any(|d| d.variant == Variant::Gto) {
@@ -54,6 +87,7 @@ pub fn hand_grades(h: &LiveHand) -> Vec<Grade> {
                 verdict: d.verdict,
                 loss: d.ev_loss.max(0.0),
                 loss_pct: d.ev_loss_pct.max(0.0),
+                chart: None,
             })
             .collect()
     })
@@ -65,14 +99,16 @@ pub fn listed(history: &[LiveHand], f: &HistoryFilter) -> Vec<usize> {
 }
 
 /// A verdict as a small colored pill (✔, ?!, ?, ??).
-fn grade_pill(ui: &mut egui::Ui, g: &Grade) -> egui::Response {
-    let loss = if g.verdict > Verdict::Best && g.loss >= 0.5 {
+pub fn grade_pill(ui: &mut egui::Ui, g: &Grade) -> egui::Response {
+    let why = if let Some(f) = g.chart {
+        format!(", the chart plays it {} of the time", trainer::preflop_line::freq_text(f))
+    } else if g.verdict > Verdict::Best && g.loss >= 0.5 {
         format!(", gave up {} ({:.1}% of the pot)", widgets::bb(g.loss.round() as i64), g.loss_pct)
     } else {
         String::new()
     };
     widgets::pill(ui, g.verdict.symbol(), Color32::BLACK, theme::verdict_color(g.verdict))
-        .on_hover_text(format!("{} · {}: {}{loss}", g.street.name(), g.label, g.verdict.label()))
+        .on_hover_text(format!("{} · {}: {}{why}", g.street.name(), g.label, g.verdict.label()))
 }
 
 const COLS: [(&str, f32); 6] =
@@ -87,7 +123,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.heading(format!("Finished hands ({n})"));
-            ui.label(widgets::weak("Click a hand to open its solver review."));
+            ui.label(widgets::weak("Click a hand to open its review."));
         });
         ui.add_space(4.0);
         if n == 0 {
@@ -190,33 +226,34 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("Copy export")
-                            .on_hover_text("Copy the hand and the solver's review as Markdown")
+                            .on_hover_text("Copy the hand and its review as Markdown")
                             .clicked()
                         {
                             export_md = Some(i);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            match h.review() {
-                                None => {
-                                    ui.label(widgets::small_weak("ended preflop: nothing to review"));
+                            // No solver review: the hand ended preflop.
+                            let (finished, cancelled) = h
+                                .review()
+                                .map_or((true, false), |r| r.with_status(|st| (st.finished, st.cancelled)));
+                            if !finished {
+                                ui.spinner();
+                                ui.label(RichText::new("solving…").color(theme::WARN).small());
+                            } else if cancelled {
+                                ui.label(widgets::small_weak("cancelled"));
+                            }
+                            let grades = hand_grades(h);
+                            if !reviewable(h) {
+                                ui.label(widgets::small_weak("no decisions: nothing to review"));
+                            } else if finished && grades.is_empty() {
+                                ui.label(widgets::small_weak("no graded decisions"));
+                            }
+                            for (k, g) in grades.iter().enumerate() {
+                                // Preflop grades and the solver's are apart.
+                                if k > 0 && g.chart.is_none() && grades[k - 1].chart.is_some() {
+                                    ui.label(widgets::small_weak("|"));
                                 }
-                                Some(r) => {
-                                    let (finished, cancelled) =
-                                        r.with_status(|st| (st.finished, st.cancelled));
-                                    if !finished {
-                                        ui.spinner();
-                                        ui.label(RichText::new("solving…").color(theme::WARN).small());
-                                    } else if cancelled {
-                                        ui.label(widgets::small_weak("cancelled"));
-                                    }
-                                    let grades = hand_grades(h);
-                                    if finished && grades.is_empty() {
-                                        ui.label(widgets::small_weak("no graded decisions"));
-                                    }
-                                    for g in &grades {
-                                        grade_pill(ui, g);
-                                    }
-                                }
+                                grade_pill(ui, g);
                             }
                         });
                     });
@@ -250,10 +287,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if let Some(i) = open {
         app.history_selected = Some(i);
-        if app.session.history[i].review().is_some() {
-            app.open_review(Some(i));
-        } else {
-            app.flash("That hand has no solver review (it ended preflop).");
-        }
+        app.open_review(Some(i));
     }
 }

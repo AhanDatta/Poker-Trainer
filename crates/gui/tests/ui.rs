@@ -6,6 +6,7 @@ use egui::Key;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use holdem::{Action, Street};
+use poker_trainer::review::Sel;
 use poker_trainer::strategy::GridView;
 use poker_trainer::{App, Screen};
 use std::time::Duration;
@@ -146,11 +147,14 @@ fn setup_play_review_export() {
         let v = streets.iter().map(|s| s.variant).min_by_key(|v| *v as u8).unwrap();
         let f: Vec<_> = streets.iter().filter(|s| s.variant == v).collect();
         let status = hand.review().unwrap().status();
-        let graded = status.decisions.iter().filter(|d| d.variant == v).count();
-        (poker_trainer::review::coach_items(hand.hero, &f, &status.decisions), graded)
+        let graded = status.decisions.iter().filter(|d| d.variant == v).count()
+            + hand.preflop_grades().iter().filter(|g| g.verdict.is_some()).count();
+        let line = trainer::preflop_line::preflop_line(hand);
+        (poker_trainer::review::coach_items(hand.hero, &line, &f, &status.decisions), graded)
     };
     assert_eq!(items.len(), hero_graded, "one entry per graded decision");
-    assert!(items.windows(2).all(|w| w[0].loss_pct >= w[1].loss_pct), "worst first");
+    assert!(items.iter().any(|i| i.chart.is_some()), "the preflop decisions too");
+    assert!(items.windows(2).all(|w| w[0].verdict >= w[1].verdict), "worst first");
     let before = h.state().review.sel;
     let expect = poker_trainer::review::next_mistake(&items, before);
     h.key_press(Key::M);
@@ -202,7 +206,7 @@ fn setup_play_review_export() {
         let streets = hand.streets().unwrap();
         let v = streets[0].variant;
         let f: Vec<_> = streets.iter().filter(|s| s.variant == v).collect();
-        let (si, ni) = app.review.sel.unwrap();
+        let Some(Sel::Street(si, ni)) = app.review.sel else { continue };
         if f[si].nodes[ni].seat != hero {
             seen_villain = true;
             break;
@@ -229,7 +233,7 @@ fn setup_play_review_export() {
         let streets = hand.streets().unwrap();
         let v = streets[0].variant;
         let f: Vec<_> = streets.iter().filter(|s| s.variant == v).collect();
-        let (si, ni) = app.review.sel.unwrap();
+        let Some(Sel::Street(si, ni)) = app.review.sel else { panic!("a postflop decision") };
         let node = &f[si].nodes[ni];
         // Pick the class with the most combos and click its first combo.
         let classes = node.hands.class_strategies(&f[si].board);
@@ -455,7 +459,8 @@ fn setup_controls_and_sizes() {
     click(&h, "?");
     h.run_steps(1);
     assert_eq!(h.state().screen, Screen::Help);
-    assert!(has(&h, "Grades"), "Grades");
+    assert!(has(&h, "Postflop grades (EV lost"), "the solver's grades");
+    assert!(has(&h, "Preflop grades (how often the chart"), "the charts' grades");
 }
 
 /// "Solve on: GPU": the toast in builds without GPU support, and a review
@@ -612,12 +617,21 @@ fn history_filters_and_score_states() {
     h.run_steps(2);
     let st = h.state().session.stats();
     assert!(st.decisions > 0);
-    assert!(has(&h, "Your grades"));
+    assert!(has(&h, "Your preflop grades") && has(&h, "Your postflop grades"));
     let best = st.verdicts.get(&trainer::Verdict::Best).copied().unwrap_or(0);
     assert!(has(&h, &format!("Best {best}")), "Best {best}");
     assert!(has(&h, &format!("{} decision", st.decisions)));
     if h.state().session.report().is_none_or(|r| r.decisions < 20) {
         assert!(has(&h, "not enough data yet"));
+    }
+    // The top bar's numbers never run into the tabs: a narrow window shows
+    // fewer of them.
+    for w in [1440.0, 1280.0, 1000.0] {
+        h.set_size(egui::vec2(w, 690.0));
+        h.run_steps(2);
+        let (tab, stats) = (rect_of(&h, "Sessions"), rect_of(&h, "· net"));
+        assert!(stats.left() > tab.right(), "{stats:?} over {tab:?} at {w} points");
+        assert!(has(&h, "Graded"), "the solver's grades at {w} points");
     }
 }
 
@@ -681,7 +695,7 @@ fn layout_fills_a_laptop_screen() {
             .find_map(|(si, s)| s.nodes.iter().position(|n| n.seat != hero).map(|ni| (si, ni)))
             .unwrap()
     };
-    h.state_mut().review.sel = Some(villain);
+    h.state_mut().review.sel = Some(Sel::Street(villain.0, villain.1));
     h.state_mut().review.class = None;
     h.run_steps(3);
     assert!(has(&h, "'s decision"));

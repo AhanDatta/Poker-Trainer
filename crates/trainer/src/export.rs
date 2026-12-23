@@ -1,6 +1,7 @@
 //! Exports a finished hand for sharing: the setup (table, stacks, rake,
-//! bet sizes, solver settings), the hand history, and what the solver says
-//! about every decision on the hand's line.
+//! bet sizes, solver settings), the hand history, what the charts say about
+//! the preflop decisions, and what the solver says about every decision on
+//! the hand's line after the flop.
 //!
 //! [`hand_markdown`] is meant to be pasted to a person or an AI for review;
 //! [`hand_json`] carries the same plus the solver's per-combo data.
@@ -9,6 +10,7 @@ use crate::config::{FlopMode, SolverBackend, TrainerConfig, VillainRange};
 use crate::fmt::{action_verb, bb, ActionContext, BB};
 use crate::hand::LiveHand;
 use crate::nodes::{card_text, combo_text, range_notation, LineNode, StreetSolve};
+use crate::preflop_line::{preflop_line, LineDecision};
 use crate::review::{DecisionReview, Variant};
 use holdem::combo::{combo_index, HandClass, COMBO_CLASS};
 use holdem::{Action, BetMenu, Card, Chips, HandState, PostflopMenu, Street};
@@ -158,7 +160,7 @@ pub fn solver_text(cfg: &TrainerConfig) -> String {
         s.multiway_turn_samples,
         s.multiway_river_samples,
         if s.multiway_exact_removal { "exact card removal between opponents" } else { "opponents treated as independent" },
-        if s.backend == SolverBackend::Cpu { "" } else { "; GPU allowed for heads-up solves" },
+        if s.backend == SolverBackend::Cpu { "" } else { "; GPU allowed" },
     )
 }
 
@@ -485,6 +487,120 @@ fn street_markdown(
     }
 }
 
+/// The preflop decisions against the charts: the hero's in full, and what
+/// the opponents who entered the pot did.
+fn preflop_markdown(out: &mut String, hand: &LiveHand, opts: ExportOptions) {
+    let line = preflop_line(hand);
+    let shown: Vec<&LineDecision> = line
+        .iter()
+        .filter(|d| d.seat() == hand.hero || d.taken.is_some_and(|t| d.node.actions[t] != Action::Fold))
+        .collect();
+    if shown.is_empty() {
+        return;
+    }
+    out.push_str("\n## Preflop — against the charts\n\n");
+    out.push_str("Preflop grades say how often the chart plays Hero's action with this hand (Best: its main action or at least half the time; Good ≥ 15%; Inaccuracy ≥ 5%; Mistake ≥ 1%; Blunder below). Charts have no EVs.\n");
+    for d in shown {
+        let hero = d.seat() == hand.hero;
+        let class = HandClass::from_grid_index(d.class);
+        let _ = writeln!(
+            out,
+            "\n#### {} to act — {}\nPot {}{}.",
+            who(hand, d.seat()),
+            d.before(&d.node.position),
+            bb(d.pot),
+            if d.to_call > 0 { format!(", {} to call", bb(d.to_call)) } else { String::new() }
+        );
+        if !d.charted {
+            out.push_str(
+                "No chart covers this spot; the frequencies below are the rough rules the table plays by.\n",
+            );
+        }
+        if hero {
+            let _ = writeln!(
+                out,
+                "Hero holds {} ({class}) and chose **{}** — {}.",
+                cards_text(&hand.state.hole[hand.hero]),
+                d.label(),
+                match d.verdict() {
+                    Some(v) => format!("{} {}: {}", v.symbol(), v.label(), d.grade_text()),
+                    None => d.grade_text(),
+                }
+            );
+            let _ = writeln!(out, "\n| Action | Chart mix for {class} | Whole range |\n|---|---|---|");
+            for (a, l) in d.node.labels.iter().enumerate() {
+                let mark = if d.taken == Some(a) { " ← chosen" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "| {l}{mark} | {} | {} |",
+                    pct(d.mix[a] as f64),
+                    pct(d.node.range_strategy[a])
+                );
+            }
+            if d.verdict().is_some() {
+                let roll = hand.roll(d.history_index);
+                let _ = writeln!(
+                    out,
+                    "\nRandom number at this decision: {roll:02} → the chart's mix plays {}.",
+                    d.node.labels[d.rng_pick(roll)]
+                );
+            }
+            if d.charts_changed {
+                out.push_str("The charts changed since this was graded: the grade and the hand's mix are from the charts it was graded with, the range's from the current ones.\n");
+            }
+            if opts.class_strategies {
+                chart_classes(out, d);
+            }
+        } else {
+            let _ = writeln!(out, "{} chose **{}**.", who(hand, d.seat()), d.label());
+            let _ = writeln!(
+                out,
+                "Chart strategy for {}'s whole range: {}.",
+                d.node.position,
+                mix_text(&d.node.labels, &d.node.range_strategy)
+            );
+            if opts.reveal_cards {
+                let mix: Vec<f64> = d.mix.iter().map(|&x| x as f64).collect();
+                let _ = writeln!(
+                    out,
+                    "Their actual hand {} ({class}): {}{}.",
+                    cards_text(&hand.state.hole[d.seat()]),
+                    mix_text(&d.node.labels, &mix),
+                    if d.charted && d.taken_freq().is_some_and(|f| f < 0.1) {
+                        " — the chart rarely takes the action they chose with it (a deviation)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+}
+
+/// Every hand's mix at a preflop decision.
+fn chart_classes(out: &mut String, d: &LineDecision) {
+    out.push_str("\nStrategy by hand (share in range: mix):\n```\n");
+    for (g, c) in d.node.grid.iter().enumerate() {
+        let Some(c) = c else { continue };
+        let mix: Vec<String> = d
+            .node
+            .labels
+            .iter()
+            .zip(&c.strategy)
+            .filter(|(_, &f)| f >= 0.005)
+            .map(|(l, &f)| format!("{l} {:.0}%", 100.0 * f))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{:<4} {:>3.0}%: {}",
+            HandClass::from_grid_index(g).to_string(),
+            100.0 * c.weight,
+            mix.join(", ")
+        );
+    }
+    out.push_str("```\n");
+}
+
 /// Decisions from a review that has no line data (hands saved by older
 /// versions).
 fn decision_markdown(out: &mut String, d: &DecisionReview) {
@@ -525,7 +641,7 @@ pub fn hand_markdown(hand: &LiveHand, cfg: &TrainerConfig) -> String {
 pub fn hand_markdown_with(hand: &LiveHand, cfg: &TrainerConfig, opts: ExportOptions) -> String {
     let st = &hand.state;
     let mut out = String::new();
-    let _ = writeln!(out, "# Hand #{} — No-Limit Hold'em, solver review export\n", hand.id);
+    let _ = writeln!(out, "# Hand #{} — No-Limit Hold'em, review export\n", hand.id);
     out.push_str("Exported from Poker Trainer. Amounts are in big blinds (bb); EVs are measured from each decision on (folding = 0).\n\n");
     out.push_str("## Setup\n\n");
     let n = st.num_players();
@@ -567,6 +683,8 @@ pub fn hand_markdown_with(hand: &LiveHand, cfg: &TrainerConfig, opts: ExportOpti
     out.push_str("\n## Hand history\n\n```\n");
     out.push_str(&history_text(hand, opts.reveal_cards));
     out.push_str("```\n");
+
+    preflop_markdown(&mut out, hand, opts);
 
     let status = hand.review().map(|r| r.status());
     let streets: Vec<Arc<StreetSolve>> = hand.streets().unwrap_or_default();
@@ -629,7 +747,7 @@ pub fn hand_markdown_with(hand: &LiveHand, cfg: &TrainerConfig, opts: ExportOpti
             let _ = writeln!(out, "- {n}");
         }
     }
-    out.push_str("\nGrades: Best ≤ 1% of the pot lost · Good ≤ 3% · Inaccuracy ≤ 6% · Mistake ≤ 12% · Blunder > 12%.\n");
+    out.push_str("\nPostflop grades: Best ≤ 1% of the pot lost · Good ≤ 3% · Inaccuracy ≤ 6% · Mistake ≤ 12% · Blunder > 12%.\n");
     out
 }
 
@@ -686,8 +804,36 @@ fn node_json(hand: &LiveHand, s: &StreetSolve, node: &LineNode) -> Value {
     })
 }
 
-/// The hand as JSON: setup, history, graded decisions and the solver's
-/// per-combo data at every decision on the line.
+/// A preflop decision against the charts.
+fn preflop_json(hand: &LiveHand, d: &LineDecision) -> Value {
+    let by_label = |f: &dyn Fn(usize) -> f64| -> serde_json::Map<String, Value> {
+        let round = |x: f64| (x * 10000.0).round() / 10000.0;
+        d.node.labels.iter().enumerate().map(|(a, l)| (l.clone(), json!(round(f(a))))).collect()
+    };
+    json!({
+        "seat": d.seat(),
+        "player": who(hand, d.seat()),
+        "history_index": d.history_index,
+        "spot": d.key,
+        "charted": d.charted,
+        "line_before": d.before(&d.node.position),
+        "pot_bb": d.pot as f64 / BB as f64,
+        "to_call_bb": d.to_call as f64 / BB as f64,
+        "actions": d.node.labels,
+        "taken": d.taken.map(|t| d.node.labels[t].clone()),
+        "class": HandClass::from_grid_index(d.class).to_string(),
+        "mix": by_label(&|a| d.mix[a] as f64),
+        "range_strategy": by_label(&|a| d.node.range_strategy[a]),
+        "grade": d.grade.as_ref().map(|g| json!({
+            "verdict": g.verdict,
+            "chosen_freq": g.chosen_freq(),
+        })),
+    })
+}
+
+/// The hand as JSON: setup, history, the preflop decisions against the
+/// charts, graded decisions and the solver's per-combo data at every
+/// decision on the line.
 pub fn hand_json(hand: &LiveHand, cfg: &TrainerConfig) -> Value {
     let st = &hand.state;
     let status = hand.review().map(|r| r.status());
@@ -738,6 +884,7 @@ pub fn hand_json(hand: &LiveHand, cfg: &TrainerConfig) -> Value {
         "history": history,
         "result_bb": hand.hero_net().map(|n| n as f64 / BB as f64),
         "history_text": history_text(hand, true),
+        "preflop": preflop_line(hand).iter().map(|d| preflop_json(hand, d)).collect::<Vec<_>>(),
         "decisions": status.as_ref().map(|s| s.decisions.clone()).unwrap_or_default(),
         "notes": status.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
         "streets": streets.iter().map(|s| json!({

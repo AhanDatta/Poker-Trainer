@@ -20,10 +20,15 @@ enum Stage {
     ReviewHero,
     ReviewVillain,
     ReviewEv,
+    ReviewPreflop,
+    ReviewPreflopVillain,
     Explore,
     History,
     Score,
     StudyPreflop,
+    HandOver,
+    ReviewEndedPreflop,
+    SetupPositions,
     Done,
 }
 
@@ -122,7 +127,7 @@ impl Driver {
                     .enumerate()
                     .find_map(|(si, s)| s.nodes.iter().position(|n| n.seat != hero).map(|ni| (si, ni)));
                 if let Some((si, ni)) = found {
-                    app.review.sel = Some((si, ni));
+                    app.review.sel = Some(poker_trainer::review::Sel::Street(si, ni));
                     app.review.class = None;
                     let node = &filtered[si].nodes[ni];
                     // A combo of the class with the most combos in range.
@@ -144,7 +149,28 @@ impl Driver {
                 self.app.review.view = GridView::Ev;
                 self.settle = 3;
                 self.shot_after = Some("05-review-ev");
-                self.stage = Stage::Explore;
+                self.stage = Stage::ReviewPreflop;
+            }
+            Stage::ReviewPreflop | Stage::ReviewPreflopVillain => {
+                // A preflop decision: the hero's last, then an opponent's.
+                let hero_turn = self.stage == Stage::ReviewPreflop;
+                let hand = app.review_hand().unwrap();
+                let line = trainer::preflop_line::preflop_line(hand);
+                let found = line.iter().rposition(|d| {
+                    let folded = d.taken.is_some_and(|t| d.node.actions[t] == Action::Fold);
+                    (d.seat() == hand.hero) == hero_turn && (hero_turn || !folded)
+                });
+                app.review.view = GridView::Strategy;
+                app.review.class = None;
+                if let Some(i) = found {
+                    app.review.sel = Some(poker_trainer::review::Sel::Preflop(i));
+                }
+                self.settle = 3;
+                (self.shot_after, self.stage) = if hero_turn {
+                    (Some("10-review-preflop"), Stage::ReviewPreflopVillain)
+                } else {
+                    (Some("11-review-preflop-villain"), Stage::Explore)
+                };
             }
             Stage::Explore => {
                 if app.screen != Screen::Study {
@@ -206,6 +232,47 @@ impl Driver {
                 app.open_study();
                 self.settle = 4;
                 self.shot_after = Some("09-study-preflop");
+                self.stage = Stage::HandOver;
+            }
+            Stage::HandOver => {
+                // Hands without a solver, until one ends preflop with a
+                // grade: its grades on the table, then its review.
+                app.session.config.solver.enabled = false;
+                if app.hand_finished() && app.screen != Screen::Table {
+                    app.play();
+                }
+                let done = |h: &trainer::LiveHand| {
+                    h.is_finished() && h.state.board.is_empty() && !h.preflop_grades().is_empty()
+                };
+                while !app.current().is_some_and(done) {
+                    let Some(hand) = app.current() else { return };
+                    if hand.is_finished() {
+                        app.start_hand();
+                    } else if hand.hero_to_act() {
+                        let acts = hand.hero_actions();
+                        let raise = acts.iter().copied().find(|a| matches!(a, Action::Raise(_)));
+                        let a = raise.filter(|_| hand.preflop_grades().is_empty()).unwrap_or(acts[0]);
+                        app.hero_act(a);
+                    } else {
+                        app.tick();
+                    }
+                }
+                self.settle = 3;
+                self.shot_after = Some("12-table-hand-over");
+                self.stage = Stage::ReviewEndedPreflop;
+            }
+            Stage::ReviewEndedPreflop => {
+                app.open_review(None);
+                self.settle = 3;
+                self.shot_after = Some("13-review-ended-preflop");
+                self.stage = Stage::SetupPositions;
+            }
+            Stage::SetupPositions => {
+                app.session.config.hero_position = trainer::HeroPosition::seats(["SB", "BB"]).unwrap();
+                app.screen = Screen::Setup;
+                app.setup_focus = poker_trainer::setup::SetupItem::Position;
+                self.settle = 3;
+                self.shot_after = Some("14-setup-positions");
                 self.stage = Stage::Done;
             }
             Stage::Done => {

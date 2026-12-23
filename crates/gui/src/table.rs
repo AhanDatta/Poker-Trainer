@@ -2,6 +2,8 @@
 //! action buttons.
 
 use crate::app::{App, Screen};
+use crate::history::{grade_pill, preflop_grades};
+use crate::review::reviewable;
 use crate::theme;
 use crate::widgets::{self, bb, paint_card, Job};
 use egui::{pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
@@ -66,7 +68,7 @@ fn keys(app: &mut App) {
         match k.key {
             Key::N | Key::Enter if finished => app.start_hand(),
             Key::R if finished => app.open_review(None),
-            Key::R => app.flash("Finish the hand first, then open the solver review."),
+            Key::R => app.flash("Finish the hand first, then open its review."),
             Key::H => app.goto(Screen::History),
             Key::G => app.goto(Screen::Score),
             Key::S | Key::Escape => {
@@ -524,12 +526,14 @@ fn actions_panel(app: &mut App, ui: &mut egui::Ui) {
             if ui.add(widgets::big_button(next, Some(theme::ACCENT), 160.0)).clicked() {
                 cmd = Some('n');
             }
-            let has_review = hand.review().is_some();
             let review = ui.add_enabled(
-                has_review,
-                widgets::big_button(RichText::new("Solver review  [R]"), None, 170.0),
+                reviewable(hand),
+                widgets::big_button(RichText::new("Review  [R]"), None, 170.0),
             );
-            if review.on_disabled_hover_text("The hand ended before the flop: nothing to review.").clicked() {
+            if review
+                .on_disabled_hover_text("You made no decisions in this hand: nothing to review.")
+                .clicked()
+            {
                 cmd = Some('r');
             }
             if ui.add(widgets::big_button(RichText::new("History  [H]"), None, 120.0)).clicked() {
@@ -569,8 +573,9 @@ pub fn elapsed(s: &trainer::ReviewStatus) -> String {
     }
 }
 
-/// The solver review of this hand: what it is doing, how far along it
-/// is, and a button to open it when ready. Returns 'r' when clicked.
+/// The review of this hand: the preflop grades (once it's over), what the
+/// solver is doing and how far along it is, and a button to open it when
+/// ready. Returns 'r' when clicked.
 fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
     let purple = Color32::from_rgb(200, 150, 240);
     let mut cmd = None;
@@ -581,14 +586,30 @@ fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Solver review").strong().color(purple));
+            ui.label(RichText::new("Review").strong().color(purple));
+            let grades = preflop_grades(hand);
+            if !grades.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Preflop");
+                    for g in &grades {
+                        grade_pill(ui, g);
+                        ui.label(widgets::small_weak(&g.label));
+                    }
+                });
+            }
             let Some(r) = hand.review() else {
                 ui.label(widgets::small_weak(if hand.is_finished() {
-                    "No postflop decisions in this hand: nothing to review."
+                    if !reviewable(hand) {
+                        "You made no decisions in this hand: nothing to review."
+                    } else if grades.is_empty() {
+                        "No chart covers your preflop spots, so they aren't graded."
+                    } else {
+                        "Graded against the charts. No postflop decisions."
+                    }
                 } else if hand.hero_folded() {
-                    "You folded before the flop: nothing to review."
+                    "You folded: your preflop decisions are graded when the hand is over."
                 } else {
-                    "Starts when the flop is dealt and grades your postflop decisions."
+                    "The charts grade your preflop decisions when the hand is over; the solver starts when the flop is dealt and grades the rest."
                 }));
                 return;
             };
