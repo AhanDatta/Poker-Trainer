@@ -576,10 +576,23 @@ fn history_filters_and_score_states() {
     };
     assert_eq!(all.len(), h.state().session.history.len());
     assert!(all.windows(2).all(|w| w[0] > w[1]), "newest first");
-    for &i in &with_mistakes {
-        let g = poker_trainer::history::hand_grades(&h.state().session.history[i]);
-        assert!(g.iter().any(|g| g.verdict >= trainer::Verdict::Inaccuracy));
-    }
+    // From the solver's and the charts' grades themselves.
+    let bad = |v: trainer::Verdict| v >= trainer::Verdict::Inaccuracy;
+    let (post, pre): (Vec<bool>, Vec<bool>) = h
+        .state()
+        .session
+        .history
+        .iter()
+        .map(|x| {
+            let gto = |d: &&trainer::DecisionReview| d.variant == trainer::Variant::Gto;
+            let post =
+                x.review().is_some_and(|r| r.status().decisions.iter().filter(gto).any(|d| bad(d.verdict)));
+            (post, x.preflop_grades().iter().filter_map(|g| g.verdict).any(bad))
+        })
+        .unzip();
+    let expected: Vec<usize> = (0..post.len()).rev().filter(|&i| post[i] || pre[i]).collect();
+    assert_eq!(with_mistakes, expected);
+    assert!((0..post.len()).any(|i| post[i] && !pre[i]), "a hand with only a postflop mistake");
     click(&h, "With mistakes");
     h.run_steps(2);
     assert!(h.state().history_filter.mistakes_only);

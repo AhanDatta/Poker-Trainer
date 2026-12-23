@@ -11,8 +11,10 @@ use crate::widgets::{self, ev_text, GridCell, Job};
 use egui::{vec2, Color32, RichText};
 use holdem::combo::{HandClass, NUM_CLASSES};
 use holdem::{Action, Card};
+use trainer::fmt::BB;
 use trainer::nodes::{class_fill, ClassStrategy, ComboRow, NodeHands};
 use trainer::study::PreflopNode;
+use trainer::{LiveHand, TrainerConfig};
 
 /// What the grid shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -453,6 +455,12 @@ pub fn chart_table(ui: &mut egui::Ui, id: &str, n: &PreflopNode, mix: &[f32], ta
             ui.end_row();
         }
     });
+}
+
+/// Whether the hand was played at stacks its charts aren't made for: the
+/// built-in ones are for 100bb (the user's own are taken to fit).
+pub fn rough_charts(hand: &LiveHand, cfg: &TrainerConfig) -> bool {
+    hand.state.starting_stacks[hand.hero] != 100 * BB && cfg.charts_for(hand.state.num_players()).is_none()
 }
 
 /// The selected hand at a chart decision (charts play every combo of a

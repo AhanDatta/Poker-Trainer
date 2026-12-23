@@ -27,6 +27,7 @@ pub enum Sel {
     Preflop(usize),
     /// A decision in a solved street: (street index within the variant,
     /// node index).
+    /// (In an old save without line data: 0, and the graded decision.)
     Street(usize, usize),
 }
 
@@ -48,8 +49,8 @@ pub struct ReviewState {
     pub class: Option<usize>,
     pub combo: Option<usize>,
     pub view: GridView,
-    /// Old saves without line data: the selected graded decision.
-    pub legacy: usize,
+    /// The selection changed: bring its row into view.
+    scroll: bool,
     /// The hand's preflop line (made when the hand is opened).
     line: Option<Arc<Vec<LineDecision>>>,
 }
@@ -63,6 +64,7 @@ impl ReviewState {
     fn select(&mut self, sel: Sel) {
         if self.sel != Some(sel) {
             self.sel = Some(sel);
+            self.scroll = true;
             self.class = None;
             self.combo = None;
             if let GridView::Range(_) = self.view {
@@ -187,45 +189,53 @@ pub fn coach_items(
     streets: &[&Arc<StreetSolve>],
     decisions: &[DecisionReview],
 ) -> Vec<CoachItem> {
-    let mut items: Vec<CoachItem> = Vec::new();
-    for (i, d) in line.iter().enumerate() {
-        let Some(g) = &d.grade else { continue };
-        if let (Some(verdict), Some(freq)) = (g.verdict, g.chosen_freq()) {
-            items.push(CoachItem {
-                sel: Sel::Preflop(i),
-                street: Street::Preflop,
-                label: d.label().to_string(),
-                verdict,
-                loss: 0.0,
-                loss_pct: 0.0,
-                chart: Some(freq),
-            });
-        }
-    }
+    let mut items = preflop_items(line);
     for (si, s) in streets.iter().enumerate() {
         for (ni, node) in s.nodes.iter().enumerate().filter(|(_, n)| n.seat == hero) {
             if let Some(d) = decision_for(decisions, s, node) {
-                items.push(CoachItem {
-                    sel: Sel::Street(si, ni),
-                    street: s.street,
-                    label: node
-                        .taken
-                        .map(|t| node.labels[t].clone())
-                        .unwrap_or_else(|| d.labels[d.chosen].clone()),
-                    verdict: d.verdict,
-                    loss: d.ev_loss.max(0.0),
-                    loss_pct: d.ev_loss_pct.max(0.0),
-                    chart: None,
-                });
+                let label = node.taken.map(|t| node.labels[t].clone());
+                items.push(solver_item(Sel::Street(si, ni), label, d));
             }
         }
     }
-    // Stable: ties keep line order.
+    worst_first(&mut items);
+    items
+}
+
+fn preflop_items(line: &[LineDecision]) -> Vec<CoachItem> {
+    let item = |(i, d): (usize, &LineDecision)| {
+        let g = d.grade.as_ref()?;
+        Some(CoachItem {
+            sel: Sel::Preflop(i),
+            street: Street::Preflop,
+            label: d.label().to_string(),
+            verdict: g.verdict?,
+            loss: 0.0,
+            loss_pct: 0.0,
+            chart: Some(g.chosen_freq()?),
+        })
+    };
+    line.iter().enumerate().filter_map(item).collect()
+}
+
+fn solver_item(sel: Sel, label: Option<String>, d: &DecisionReview) -> CoachItem {
+    CoachItem {
+        sel,
+        street: d.street,
+        label: label.unwrap_or_else(|| d.labels[d.chosen].clone()),
+        verdict: d.verdict,
+        loss: d.ev_loss.max(0.0),
+        loss_pct: d.ev_loss_pct.max(0.0),
+        chart: None,
+    }
+}
+
+/// Stable: ties keep line order.
+fn worst_first(items: &mut [CoachItem]) {
     items.sort_by(|a, b| {
         let freq = |i: &CoachItem| i.chart.unwrap_or(0.0);
         (b.verdict.cmp(&a.verdict)).then(b.loss_pct.total_cmp(&a.loss_pct)).then(freq(a).total_cmp(&freq(b)))
     });
-    items
 }
 
 /// The mistake to show after `cur` (worst first, wrapping around): the
@@ -240,7 +250,16 @@ pub fn next_mistake(items: &[CoachItem], cur: Option<Sel>) -> Option<Sel> {
 }
 
 /// Above the review: the hero's decisions, worst first, one click away.
-fn coach_strip(ctx: &egui::Context, items: &[CoachItem], rs: &mut ReviewState, finished: bool) {
+fn coach_strip(
+    ctx: &egui::Context,
+    hand: &LiveHand,
+    items: &[CoachItem],
+    rs: &mut ReviewState,
+    finished: bool,
+) {
+    // Not every decision is graded: streets not solved (yet) or not
+    // analyzed, and preflop spots without a chart.
+    let made = hand.state.history.iter().filter(|r| r.player == hand.hero).count();
     egui::TopBottomPanel::top("review-coach")
         .frame(
             egui::Frame::new()
@@ -280,9 +299,18 @@ fn coach_strip(ctx: &egui::Context, items: &[CoachItem], rs: &mut ReviewState, f
                 if pre > 0 {
                     parts.push(format!("{pre} off the chart"));
                 }
-                let summary = if bad == 0 { "all Best or Good".to_string() } else { parts.join(" · ") };
-                ui.label(widgets::weak(summary))
-                    .on_hover_text(format!("{} graded, {bad} graded Inaccuracy or worse", items.len()));
+                if bad == 0 {
+                    parts.push("all Best or Good".to_string());
+                }
+                let mut summary = parts.join(" · ");
+                if items.len() < made {
+                    let so_far = if finished { "" } else { " so far" };
+                    summary = format!("{} of {made} graded{so_far}: {summary}", items.len());
+                }
+                ui.label(widgets::weak(summary)).on_hover_text(format!(
+                    "{} of your {made} decisions graded, {bad} graded Inaccuracy or worse",
+                    items.len()
+                ));
                 ui.add_space(6.0);
                 for it in items {
                     let selected = rs.sel == Some(it.sel);
@@ -435,12 +463,10 @@ fn header(
                 ));
                 ui.label(RichText::new(widgets::signed_bb(net)).color(theme::net_color(net)).strong());
                 // Variants.
-                let mut variants: Vec<Variant> = match streets {
-                    Ok(s) if !s.is_empty() => s.iter().map(|s| s.variant).collect(),
-                    _ => status.decisions.iter().map(|d| d.variant).collect(),
+                let variants = match streets {
+                    Ok(s) if !s.is_empty() => variants(s.iter().map(|s| s.variant)),
+                    _ => variants(status.decisions.iter().map(|d| d.variant)),
                 };
-                variants.sort_by_key(|v| *v as u8);
-                variants.dedup();
                 if variants.len() > 1 {
                     ui.add_space(10.0);
                     let cur = rs.variant.filter(|v| variants.contains(v)).unwrap_or(variants[0]);
@@ -521,6 +547,46 @@ fn header(
         });
 }
 
+/// The solves there are, GTO ranges first.
+fn variants(of: impl Iterator<Item = Variant>) -> Vec<Variant> {
+    let mut v: Vec<Variant> = of.collect();
+    v.sort_by_key(|v| *v as u8);
+    v.dedup();
+    v
+}
+
+/// Keyboard: the solve with the other ranges.
+fn variant_key(ctx: &egui::Context, rs: &mut ReviewState, all: &[Variant], shown: Variant) {
+    if ctx.input(|i| i.key_pressed(Key::V)) && !ctx.wants_keyboard_input() {
+        if let Some(&other) = all.iter().find(|&&v| v != shown) {
+            rs.set_variant(other);
+        }
+    }
+}
+
+/// Keyboard: previous / next decision on the line, next mistake.
+fn selection_keys(ctx: &egui::Context, rs: &mut ReviewState, flat: &[Sel], items: &[CoachItem]) {
+    if ctx.wants_keyboard_input() {
+        return;
+    }
+    let pos = flat.iter().position(|&x| Some(x) == rs.sel).unwrap_or(0);
+    let (up, down, mistake) = ctx.input(|i| {
+        (
+            i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::K),
+            i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::J),
+            i.key_pressed(Key::M),
+        )
+    });
+    if up && pos > 0 {
+        rs.select(flat[pos - 1]);
+    } else if down && pos + 1 < flat.len() {
+        rs.select(flat[pos + 1]);
+    }
+    if let Some(sel) = next_mistake(items, rs.sel).filter(|_| mistake) {
+        rs.select(sel);
+    }
+}
+
 /// The hand's line: the preflop decisions, then every solved street's
 /// (none for a hand that ended preflop, or before the first solve is done).
 #[allow(clippy::too_many_arguments)]
@@ -561,40 +627,14 @@ fn line_view(
             }
         }
     }
-    // Keyboard: previous / next decision on the line.
     let mut flat = preflop::selectable(hand, line);
     flat.extend(
         streets.iter().enumerate().flat_map(|(si, s)| (0..s.nodes.len()).map(move |ni| Sel::Street(si, ni))),
     );
-    let pos = flat.iter().position(|&x| Some(x) == rs.sel).unwrap_or(0);
-    let (up, down, v) = ctx.input(|i| {
-        (
-            i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::K),
-            i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::J),
-            i.key_pressed(Key::V),
-        )
-    });
-    if !ctx.wants_keyboard_input() {
-        if up && pos > 0 {
-            rs.select(flat[pos - 1]);
-        } else if down && pos + 1 < flat.len() {
-            rs.select(flat[pos + 1]);
-        }
-        if v {
-            let mut vs: Vec<Variant> = all.iter().map(|s| s.variant).collect();
-            vs.dedup();
-            if let Some(other) = vs.into_iter().find(|x| *x != variant) {
-                rs.set_variant(other);
-            }
-        }
-    }
     let items = coach_items(hand.hero, line, &streets, &status.decisions);
-    if ctx.input(|i| i.key_pressed(Key::M)) && !ctx.wants_keyboard_input() {
-        if let Some(sel) = next_mistake(&items, rs.sel) {
-            rs.select(sel);
-        }
-    }
-    coach_strip(ctx, &items, rs, status.finished);
+    selection_keys(ctx, rs, &flat, &items);
+    variant_key(ctx, rs, &variants(all.iter().map(|s| s.variant)), variant);
+    coach_strip(ctx, hand, &items, rs, status.finished);
     timeline(ctx, hand, status, line, &streets, rs);
     let (si, ni) = match rs.sel.filter(|&s| valid(s)) {
         Some(Sel::Street(si, ni)) => (si, ni),
@@ -765,10 +805,17 @@ fn timeline(
     rs: &mut ReviewState,
 ) {
     let width = ctx.content_rect().width();
+    let scroll = std::mem::take(&mut rs.scroll);
     egui::SidePanel::left("timeline").default_width(timeline_width(width)).min_width(220.0).show(ctx, |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(6.0);
-            preflop::timeline(ui, hand, line, rs);
+            preflop::timeline(ui, hand, line, rs, scroll);
+            if streets.is_empty() && status.finished {
+                // Why there's nothing after the flop (e.g. a 4-way pot).
+                for n in &status.notes {
+                    ui.label(widgets::small_weak(format!("• {n}")));
+                }
+            }
             for (si, s) in streets.iter().enumerate() {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -812,6 +859,9 @@ fn timeline(
                         egui::Button::selectable(selected, job.build())
                             .min_size(vec2(ui.available_width(), 24.0)),
                     );
+                    if selected && scroll {
+                        r.scroll_to_me(None);
+                    }
                     if r.clicked() {
                         rs.select(sel);
                     }
@@ -1092,45 +1142,62 @@ fn legacy_view(
     cfg: &TrainerConfig,
     cmds: &mut Vec<Cmd>,
 ) {
-    let variant = rs.variant.filter(|v| status.decisions.iter().any(|d| d.variant == *v));
-    let decisions: Vec<&DecisionReview> = match variant {
-        Some(v) => status.decisions.iter().filter(|d| d.variant == v).collect(),
-        None => {
-            let first = status.decisions[0].variant;
-            status.decisions.iter().filter(|d| d.variant == first).collect()
-        }
-    };
-    let sel = rs.legacy.min(decisions.len() - 1);
-    egui::SidePanel::left("legacy-list").default_width(260.0).show(ctx, |ui| {
-        ui.add_space(6.0);
-        preflop::timeline(ui, hand, line, rs);
-        ui.add_space(6.0);
-        ui.label(RichText::new("Your decisions").color(theme::ACCENT).strong());
-        let preflop = matches!(rs.sel, Some(Sel::Preflop(_)));
-        for (i, d) in decisions.iter().enumerate() {
-            let job = widgets::Job::new(14.0)
-                .text(format!("{} ", d.street.name()), theme::GOLD)
-                .text(&d.labels[d.chosen], theme::TEXT)
-                .text(format!("  {} {}", d.verdict.symbol(), d.verdict.label()), theme::verdict_color(d.verdict));
-            if ui.add(egui::Button::selectable(i == sel && !preflop, job.build())).clicked() {
-                rs.legacy = i;
-                rs.sel = None;
-            }
-        }
-        ui.add_space(8.0);
-        ui.label(widgets::small_weak(if hand.has_line_data() {
-            "This hand's per-combo solver data couldn't be read, so only your graded decisions are shown."
-        } else {
-            "This hand was saved by an older version: only your graded decisions were kept (no per-combo data or opponents' decisions)."
-        }));
-    });
-    if let Some(d) = match rs.sel {
-        Some(Sel::Preflop(i)) => line.get(i),
-        _ => None,
-    } {
-        return preflop::view(ctx, hand, d, rs, cfg, cmds);
+    let solves = variants(status.decisions.iter().map(|d| d.variant));
+    let current = |rs: &ReviewState| rs.variant.filter(|v| solves.contains(v)).unwrap_or(solves[0]);
+    variant_key(ctx, rs, &solves, current(rs));
+    let variant = current(rs);
+    let decisions: Vec<&DecisionReview> = status.decisions.iter().filter(|d| d.variant == variant).collect();
+    if !rs.sel.is_some_and(|s| match s {
+        Sel::Preflop(i) => i < line.len(),
+        Sel::Street(_, i) => i < decisions.len(),
+    }) {
+        rs.select(Sel::Street(0, 0));
     }
-    let d = decisions[sel];
+    let mut flat = preflop::selectable(hand, line);
+    flat.extend((0..decisions.len()).map(|i| Sel::Street(0, i)));
+    let mut items = preflop_items(line);
+    items.extend(decisions.iter().enumerate().map(|(i, d)| solver_item(Sel::Street(0, i), None, d)));
+    worst_first(&mut items);
+    selection_keys(ctx, rs, &flat, &items);
+    coach_strip(ctx, hand, &items, rs, status.finished);
+    let scroll = std::mem::take(&mut rs.scroll);
+    egui::SidePanel::left("legacy-list").default_width(260.0).show(ctx, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(6.0);
+            preflop::timeline(ui, hand, line, rs, scroll);
+            ui.add_space(6.0);
+            ui.label(RichText::new("After the flop").color(theme::GOLD).strong());
+            for (i, d) in decisions.iter().enumerate() {
+                let sel = Sel::Street(0, i);
+                let selected = rs.sel == Some(sel);
+                let job = widgets::Job::new(14.0)
+                    .text(format!("{} ", d.street.name()), theme::GOLD)
+                    .text(&d.labels[d.chosen], theme::TEXT)
+                    .text(
+                        format!("  {} {}", d.verdict.symbol(), d.verdict.label()),
+                        theme::verdict_color(d.verdict),
+                    );
+                let r = ui.add(egui::Button::selectable(selected, job.build()));
+                if selected && scroll {
+                    r.scroll_to_me(None);
+                }
+                if r.clicked() {
+                    rs.select(sel);
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(widgets::small_weak(if hand.has_line_data() {
+                "This hand's per-combo solver data couldn't be read, so only your graded decisions are shown."
+            } else {
+                "This hand was saved by an older version: after the flop, only your graded decisions were kept (no per-combo data or opponents' decisions)."
+            }));
+        });
+    });
+    let d = match rs.sel {
+        Some(Sel::Preflop(i)) => return preflop::view(ctx, hand, &line[i], rs, cfg, cmds),
+        Some(Sel::Street(_, i)) => decisions[i],
+        None => return,
+    };
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(d.street.name()).size(18.0).strong().color(theme::GOLD));
@@ -1196,7 +1263,14 @@ fn legacy_view(
                 ui.label(l);
             });
         }
-        let _ = hand;
+        ui.label(widgets::small_weak(format!(
+            "Solved on {} · exploitability {:.2}% of the pot",
+            d.solver.describe(),
+            d.exploitability_pct
+        )));
+        for n in d.notes.iter().chain(&status.notes) {
+            ui.label(widgets::small_weak(format!("• {n}")));
+        }
     });
 }
 

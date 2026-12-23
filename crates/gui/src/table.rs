@@ -2,7 +2,7 @@
 //! action buttons.
 
 use crate::app::{App, Screen};
-use crate::history::{grade_pill, preflop_grades};
+use crate::history::{grade_pill, preflop_grades, solver_grades};
 use crate::review::reviewable;
 use crate::theme;
 use crate::widgets::{self, bb, paint_card, Job};
@@ -19,7 +19,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let side = log_width(ctx.content_rect().width());
     egui::SidePanel::right("log").default_width(side).min_width(240.0).show(ctx, |ui| {
         if let Some(hand) = app.current() {
-            cmd = log_panel(ui, hand);
+            cmd = log_panel(ui, hand, app.session.config.solver.enabled);
         }
     });
     if cmd == Some('r') {
@@ -435,7 +435,7 @@ fn felt(ui: &mut egui::Ui, hand: &LiveHand, show_style: bool) {
     }
 }
 
-fn log_panel(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
+fn log_panel(ui: &mut egui::Ui, hand: &LiveHand, solver_on: bool) -> Option<char> {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("Hand #{}", hand.id)).strong().size(18.0).color(theme::ACCENT));
@@ -443,7 +443,7 @@ fn log_panel(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
         ui.label(widgets::small_weak(if n == 2 { "Heads-up".to_string() } else { format!("{n}-handed") }));
     });
     ui.add_space(4.0);
-    let cmd = solver_box(ui, hand);
+    let cmd = solver_box(ui, hand, solver_on);
     ui.add_space(6.0);
     ui.label(RichText::new("Hand log").strong().size(16.0));
     ui.separator();
@@ -576,7 +576,7 @@ pub fn elapsed(s: &trainer::ReviewStatus) -> String {
 /// The review of this hand: the preflop grades (once it's over), what the
 /// solver is doing and how far along it is, and a button to open it when
 /// ready. Returns 'r' when clicked.
-fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
+fn solver_box(ui: &mut egui::Ui, hand: &LiveHand, solver_on: bool) -> Option<char> {
     let purple = Color32::from_rgb(200, 150, 240);
     let mut cmd = None;
     egui::Frame::new()
@@ -603,11 +603,15 @@ fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
                         "You made no decisions in this hand: nothing to review."
                     } else if grades.is_empty() {
                         "No chart covers your preflop spots, so they aren't graded."
+                    } else if hand.hero_saw_flop() {
+                        "Graded against the charts. The solver is off, so nothing after the flop is graded."
                     } else {
                         "Graded against the charts. No postflop decisions."
                     }
                 } else if hand.hero_folded() {
                     "You folded: your preflop decisions are graded when the hand is over."
+                } else if !solver_on {
+                    "The charts grade your preflop decisions when the hand is over. The solver is off, so nothing after the flop is graded."
                 } else {
                     "The charts grade your preflop decisions when the hand is over; the solver starts when the flop is dealt and grades the rest."
                 }));
@@ -615,7 +619,7 @@ fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
             };
             enum State {
                 Running { stage: String, frac: Option<f32>, detail: String },
-                Ready(usize),
+                Ready,
                 Cancelled,
                 Failed(String),
             }
@@ -625,7 +629,7 @@ fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
                 } else if s.finished && s.cancelled {
                     State::Cancelled
                 } else if s.finished {
-                    State::Ready(s.decisions.len())
+                    State::Ready
                 } else {
                     let mut parts = Vec::new();
                     let frac = s.progress.map(|p| {
@@ -655,10 +659,20 @@ fn solver_box(ui: &mut egui::Ui, hand: &LiveHand) -> Option<char> {
                     if let Some(f) = frac {
                         ui.add(egui::ProgressBar::new(f.clamp(0.0, 1.0)).desired_height(6.0));
                     }
-                    ui.label(widgets::small_weak("Keep playing: the review finishes in the background."));
+                    ui.label(widgets::small_weak(if hand.is_finished() {
+                        "Dealing the next hand stops this review: streets not solved by then stay ungraded."
+                    } else {
+                        "Keep playing: the review goes on in the background."
+                    }));
                 }
-                State::Ready(n) => {
-                    ui.label(RichText::new(format!("✔ Ready: {n} decision(s) graded")).color(theme::GOOD));
+                State::Ready => {
+                    // (Counted here: `solver_grades` locks the status too.)
+                    let text = match solver_grades(hand).len() {
+                        0 => "✔ Ready: no graded postflop decisions".to_string(),
+                        1 => "✔ Ready: 1 postflop decision graded".to_string(),
+                        n => format!("✔ Ready: {n} postflop decisions graded"),
+                    };
+                    ui.label(RichText::new(text).color(theme::GOOD));
                     if hand.is_finished() {
                         let b = egui::Button::new(RichText::new("Open review  [R]").color(Color32::BLACK))
                             .fill(purple);

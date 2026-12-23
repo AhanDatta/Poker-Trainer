@@ -8,6 +8,7 @@ use crate::strategy;
 use crate::{theme, widgets};
 use egui::{vec2, Color32, RichText};
 use holdem::Action;
+use trainer::preflop_grade::FREQ_EPS;
 use trainer::preflop_line::{freq_text, LineDecision};
 use trainer::{LiveHand, TrainerConfig};
 
@@ -32,8 +33,15 @@ fn rare(d: &LineDecision) -> Option<f32> {
     d.taken_freq().filter(|&f| d.charted && f < 0.1)
 }
 
-/// The preflop section of the timeline.
-pub(super) fn timeline(ui: &mut egui::Ui, hand: &LiveHand, line: &[LineDecision], rs: &mut ReviewState) {
+/// The preflop section of the timeline; `scroll` brings the selected row
+/// into view.
+pub(super) fn timeline(
+    ui: &mut egui::Ui,
+    hand: &LiveHand,
+    line: &[LineDecision],
+    rs: &mut ReviewState,
+    scroll: bool,
+) {
     ui.label(RichText::new("Preflop").color(theme::GOLD).strong());
     if line.is_empty() {
         ui.label(widgets::small_weak("—"));
@@ -68,12 +76,15 @@ pub(super) fn timeline(ui: &mut egui::Ui, hand: &LiveHand, line: &[LineDecision]
         } else if !d.in_range() {
             job = job.text("   off-range hand", theme::WEAK);
         } else if let Some(f) = rare(d) {
-            job = job.text(format!("   ⚠ {:.0}% for their hand", 100.0 * f), theme::WARN);
+            job = job.text(format!("   ⚠ {} for their hand", freq_text(f)), theme::WARN);
         }
         let r = ui.add(
             egui::Button::selectable(rs.sel == Some(sel), job.build())
                 .min_size(vec2(ui.available_width(), 24.0)),
         );
+        if scroll && rs.sel == Some(sel) {
+            r.scroll_to_me(None);
+        }
         if r.clicked() {
             rs.select(sel);
         }
@@ -112,7 +123,7 @@ pub(super) fn view(
                 ui.add_space(8.0);
                 widgets::full_section(ui, "Chart", |ui| {
                     ui.label(widgets::small_weak(format!("Spot [{}]", d.key)));
-                    for n in notes(hand, d) {
+                    for n in notes(hand, d, cfg) {
                         ui.label(widgets::small_weak(format!("• {n}")));
                     }
                 });
@@ -177,15 +188,17 @@ pub(super) fn view(
 }
 
 /// What to know about the charts at a decision.
-fn notes(hand: &LiveHand, d: &LineDecision) -> Vec<String> {
+fn notes(hand: &LiveHand, d: &LineDecision, cfg: &TrainerConfig) -> Vec<String> {
     let mut out = Vec::new();
-    if !d.charted {
+    if !d.charted && d.verdict().is_none() {
         out.push("No chart covers this spot: the grid shows the rough rules the table plays by here.".into());
     }
-    if d.charts_changed {
-        out.push(
-            "Your charts changed since this hand was graded: the grade and your hand's frequencies are the ones it was graded with, the grid shows the charts as they are now.".into(),
-        );
+    out.extend(d.charts_note().map(String::from));
+    if d.charted && strategy::rough_charts(hand, cfg) {
+        out.push(format!(
+            "The built-in charts are for 100bb stacks and this hand was played at {}: here they're only a rough guide, and so are the grades.",
+            widgets::bb(hand.state.starting_stacks[hand.hero])
+        ));
     }
     if !d.in_range() {
         let whose = if d.seat() == hand.hero { "Your" } else { "Their" };
@@ -289,7 +302,7 @@ fn villain_box(ui: &mut egui::Ui, hand: &LiveHand, d: &LineDecision) {
         if let Some(f) = d.taken_freq().filter(|_| d.charted) {
             let (text, color) = if f < 0.1 {
                 let often =
-                    if f <= 0.0 { "never".into() } else { format!("only {} of the time", freq_text(f)) };
+                    if f < FREQ_EPS { "never".into() } else { format!("only {} of the time", freq_text(f)) };
                 (format!("Deviation: the chart plays {} with this hand {often}.", d.label()), theme::WARN)
             } else if f < 0.5 {
                 (

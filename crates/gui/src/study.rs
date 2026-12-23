@@ -544,6 +544,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut leave = false;
     let Some(st) = app.study.as_mut() else { return };
     st.tick();
+    let charts = matches!(st.phase, Phase::Preflop(_));
     // Keys.
     let editing = st.editor.is_some();
     for k in &keys {
@@ -603,6 +604,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Phase::Preflop(_) => preflop(st, ctx),
             Phase::Postflop(_) => postflop(st, ctx),
         }
+    }
+    // Opened from a preflop decision of a hand, its reviews may still run
+    // (the charts need no solver): from the first flop on, study goes first.
+    if charts && matches!(st.phase, Phase::Postflop(_)) {
+        app.free_solver_for_study();
     }
     if leave {
         app.screen = Screen::Setup;

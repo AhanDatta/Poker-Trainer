@@ -1,12 +1,12 @@
 //! The frequency score and the saved-sessions screens.
 
 use crate::app::{App, Screen};
-use crate::{theme, widgets};
+use crate::{strategy, theme, widgets};
 use egui::{Color32, Key, RichText};
 use trainer::config::GameType;
 use trainer::save;
 use trainer::scoring::{CategoryCell, FrequencyReport, Measure, SpotRow};
-use trainer::{Stats, Verdict};
+use trainer::{LiveHand, Stats, Verdict};
 
 /// Graded decisions before the frequency score is shown as a number.
 pub const MIN_SCORE_DECISIONS: usize = 20;
@@ -122,8 +122,8 @@ fn verdict_counts(ui: &mut egui::Ui, count: impl Fn(Verdict) -> usize) {
 }
 
 /// The preflop grades: against the charts, so without EV, and apart from
-/// the solver's.
-fn preflop(ui: &mut egui::Ui, st: &Stats) {
+/// the solver's. `rough`: the charts are for other stacks than some hands'.
+fn preflop(ui: &mut egui::Ui, st: &Stats, rough: bool) {
     widgets::section(ui, "Your preflop grades (against the charts)", |ui| {
         ui.set_width(ui.available_width());
         if st.preflop_decisions == 0 {
@@ -142,6 +142,11 @@ fn preflop(ui: &mut egui::Ui, st: &Stats) {
         ui.label(widgets::weak(
             "Frequencies, not EV: these don't count in the average loss or the frequency score.",
         ));
+        if rough {
+            ui.label(widgets::weak(
+                "The built-in charts are for 100bb stacks: some of these hands were played at others, where the grades are a rough guide.",
+            ));
+        }
     });
 }
 
@@ -173,7 +178,7 @@ fn postflop(ui: &mut egui::Ui, st: &Stats) {
         if st.reviews_pending > 0 {
             ui.label(
                 RichText::new(format!(
-                    "{} review(s) still solving: their grades come in when done.",
+                    "{} review(s) still solving: their grades come in when done (dealing the next hand stops them).",
                     st.reviews_pending
                 ))
                 .color(theme::WARN),
@@ -315,7 +320,10 @@ fn score_body(app: &App, ui: &mut egui::Ui) {
     ui.heading("How you're doing");
     ui.add_space(6.0);
     let st = app.session.stats();
-    preflop(ui, &st);
+    let cfg = &app.session.config;
+    let graded = |h: &LiveHand| h.preflop_grades().iter().any(|g| g.verdict.is_some());
+    let rough = app.session.history.iter().any(|h| graded(h) && strategy::rough_charts(h, cfg));
+    preflop(ui, &st, rough);
     ui.add_space(8.0);
     postflop(ui, &st);
     ui.add_space(8.0);
@@ -381,7 +389,7 @@ pub fn show_sessions(app: &mut App, ctx: &egui::Context) {
                             ui.horizontal(|ui| {
                                 ui.label(format!("{} · {game} · {} hands ·", table_label(m.config.players), s.hands));
                                 ui.label(RichText::new(widgets::signed_bb(s.net_chips)).color(theme::net_color(s.net_chips)));
-                                ui.label(format!("· {} graded", s.decisions));
+                                ui.label(format!("· {} graded postflop", decisions(s.decisions)));
                                 if let Some(sc) = s.score {
                                     ui.label(format!("· freq score {sc:.0}"));
                                 }

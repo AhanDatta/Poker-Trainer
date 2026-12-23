@@ -111,6 +111,32 @@ pub fn grade_pill(ui: &mut egui::Ui, g: &Grade) -> egui::Response {
         .on_hover_text(format!("{} · {}: {}{why}", g.street.name(), g.label, g.verdict.label()))
 }
 
+fn grade_words(g: &Grade) -> String {
+    format!("{} · {}: {} {}", g.street.name(), g.label, g.verdict.symbol(), g.verdict.label())
+}
+
+/// A hand's grades as pills, in the room there is: those that don't fit are
+/// counted ("+3") and listed on hover.
+fn pills(ui: &mut egui::Ui, grades: &[Grade]) {
+    // The widest pill ("??") with its gap, and room for the "|" and "+n".
+    const PILL: f32 = 40.0;
+    const REST: f32 = 40.0;
+    let all = grades.len();
+    let room = ui.available_width() - REST;
+    let fit = if all as f32 * PILL <= room { all } else { (room / PILL).max(0.0) as usize };
+    for (k, g) in grades[..fit].iter().enumerate() {
+        // Preflop grades and the solver's are apart.
+        if k > 0 && g.chart.is_none() && grades[k - 1].chart.is_some() {
+            ui.label(widgets::small_weak("|"));
+        }
+        grade_pill(ui, g);
+    }
+    if fit < all {
+        let rest: Vec<String> = grades[fit..].iter().map(grade_words).collect();
+        ui.label(widgets::small_weak(format!("+{}", all - fit))).on_hover_text(rest.join("\n"));
+    }
+}
+
 const COLS: [(&str, f32); 6] =
     [("#", 50.0), ("Pos", 50.0), ("Hand", 64.0), ("Board", 150.0), ("Against", 190.0), ("Result", 86.0)];
 
@@ -248,13 +274,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             } else if finished && grades.is_empty() {
                                 ui.label(widgets::small_weak("no graded decisions"));
                             }
-                            for (k, g) in grades.iter().enumerate() {
-                                // Preflop grades and the solver's are apart.
-                                if k > 0 && g.chart.is_none() && grades[k - 1].chart.is_some() {
-                                    ui.label(widgets::small_weak("|"));
-                                }
-                                grade_pill(ui, g);
-                            }
+                            pills(ui, &grades);
                         });
                     });
                 }

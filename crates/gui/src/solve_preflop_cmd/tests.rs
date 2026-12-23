@@ -108,3 +108,31 @@ fn heads_up_lets_the_small_blind_limp_by_default() {
     assert_eq!(limp(9, Some("sb")).unwrap(), Limp::SmallBlind);
     assert!(limp(6, Some("always")).unwrap_err().to_string().contains("--limp"));
 }
+
+/// A path that can't be written fails before the solve; an existing file
+/// isn't touched by the check.
+#[test]
+fn the_output_is_checked_before_solving() {
+    // A directory in the way, and one that doesn't exist. (Solving this many
+    // deals would take hours.)
+    let dir = temp_path("in-the-way");
+    std::fs::create_dir_all(&dir).unwrap();
+    for bad in [dir, temp_path("missing-dir/charts.txt")] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = bad.clone();
+        std::thread::spawn(move || {
+            let result = run(&Settings { million_deals: 50_000.0, ..settings(&path) });
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("fails before solving");
+        let err = result.unwrap_err();
+        assert!(err.contains(&bad), "{err}");
+    }
+    let kept = temp_path("kept.txt");
+    std::fs::write(&kept, "mine").unwrap();
+    check_output(Path::new(&kept)).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "mine");
+    let fresh = temp_path("fresh.txt");
+    check_output(Path::new(&fresh)).unwrap();
+    assert!(!Path::new(&fresh).exists(), "the check leaves nothing behind");
+}

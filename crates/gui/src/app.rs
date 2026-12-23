@@ -512,7 +512,11 @@ impl App {
         // there are a few, the frequency score once it means something.
         let solver_grades = if st.decisions >= crate::score::MIN_TOPBAR_DECISIONS {
             let short = format!("Graded {} · {:.0}% good", st.decisions, 100.0 * st.accuracy());
-            vec![format!("{short} · avg loss {:.1}% pot", st.avg_loss_pct()), short]
+            vec![
+                format!("{short} · avg loss {:.1}% pot", st.avg_loss_pct()),
+                short,
+                format!("Graded {}", st.decisions),
+            ]
         } else if st.decisions > 0 {
             vec![format!("Graded {}", st.decisions)]
         } else {
@@ -520,7 +524,7 @@ impl App {
         };
         // Preflop grades have no EV: they're counted apart.
         let preflop_grades = (st.preflop_decisions >= crate::score::MIN_TOPBAR_DECISIONS)
-            .then(|| format!("Preflop {:.0}% good ·", 100.0 * st.preflop_accuracy()));
+            .then(|| format!("Preflop {:.0}% good", 100.0 * st.preflop_accuracy()));
         let score = self
             .session
             .report()
@@ -544,7 +548,8 @@ impl App {
         fits(vec![net.clone()]);
         fits(vec![hands.clone()]);
         let solver_grades = fits(solver_grades);
-        let preflop_grades = fits(Vec::from_iter(preflop_grades));
+        let dot = if solver_grades.is_some() { " ·" } else { "" };
+        let preflop_grades = fits(Vec::from_iter(preflop_grades.map(|t| t + dot)));
         let score = fits(Vec::from_iter(score));
         if let Some(text) = score {
             ui.label(text)

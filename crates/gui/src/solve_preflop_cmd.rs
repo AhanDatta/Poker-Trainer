@@ -3,6 +3,7 @@
 use anyhow::{anyhow, Context, Result};
 use preflop::generate::{self, Job};
 use preflop::{GameSpec, Limp, Realization};
+use std::path::Path;
 
 /// Most deals `--deals` accepts, in millions.
 pub const MAX_MILLION_DEALS: f64 = 100_000.0;
@@ -62,9 +63,23 @@ pub fn job(s: &Settings) -> Result<Job> {
     })
 }
 
+/// Makes sure the charts can be written before minutes of solving, by opening
+/// the file (an existing one stays as it is).
+fn check_output(path: &Path) -> Result<()> {
+    let new = !path.exists();
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(false);
+    open.open(path).with_context(|| format!("writing {}", path.display()))?;
+    if new {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
 /// Solves the preflop game with the model and writes its charts.
 pub fn run(s: &Settings) -> Result<()> {
     let job = job(s)?;
+    check_output(Path::new(s.out))?;
     println!(
         "Solving {}-handed preflop, {}bb, rake {}% capped at {}bb, {} million deals on {} threads...",
         s.players, s.stack_bb, s.rake_pct, s.rake_cap_bb, s.million_deals, job.threads

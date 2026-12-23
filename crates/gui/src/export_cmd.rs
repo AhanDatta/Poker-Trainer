@@ -26,7 +26,7 @@ pub fn run(cfg: &TrainerConfig, out: &str, session: Option<&str>) -> Result<()> 
     );
     println!("Wrote {} graded decisions to {}", report.decisions, dir.join(DECISIONS_FILE).display());
     println!(
-        "Wrote {} preflop decisions (graded against the charts) to {}",
+        "Wrote {} preflop decisions (graded where a chart covers the spot) to {}",
         report.preflop_decisions,
         dir.join(PREFLOP_FILE).display()
     );

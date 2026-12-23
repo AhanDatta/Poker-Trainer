@@ -138,7 +138,7 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
             }
         },
         SetupItem::Table => match cfg.players {
-            2 => s("Heads-up", "Two players; preflop from the heads-up solver charts."),
+            2 => s("Heads-up", "Two players; preflop from solver charts for the first decisions, hand-made approximations from 3-bets on."),
             6 => s("6-max", "Six players; preflop from the 6-max solver charts."),
             9 => s("9-max", "Full ring; preflop from the 9-max model charts (approximate, no solver set exists)."),
             n => (format!("{n} players"), String::new()),
@@ -176,21 +176,28 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
             (HeroPosition::Alternate, 2) => s("Alternate", "Alternate between SB (button) and BB."),
             (HeroPosition::Alternate, _) => s("Rotate", "The button moves every hand."),
             (HeroPosition::Random, _) => s("Random", "A random seat every hand."),
-            (HeroPosition::Seats(seats), _) if seats.len() == 1 => (
-                format!("Only {}", seats[0]),
-                format!("You always play the {}; the other players keep their seats around you.", seats[0]),
-            ),
-            (HeroPosition::Seats(seats), _) => (
-                format!("Only {}", seats.join(", ")),
-                "You play only the ticked positions, in rotation order (the button skips the others).".into(),
-            ),
+            (chosen @ HeroPosition::Seats(_), n) => {
+                let seats = ticked(chosen, n);
+                (
+                    format!("Only {}", seats.join(", ")),
+                    match seats.as_slice() {
+                        [one] => {
+                            format!("You always play the {one}; the other players keep their seats around you.")
+                        }
+                        _ => "You play only the ticked positions, in rotation order (the button skips the others)."
+                            .into(),
+                    },
+                )
+            }
         },
         SetupItem::Stack => (
             format!("{}bb", cfg.stack_bb),
-            if (cfg.stack_bb - 100.0).abs() > 1e-9 {
-                "The built-in preflop charts assume 100bb stacks.".into()
-            } else {
+            if (cfg.stack_bb - 100.0).abs() <= 1e-9 {
                 "Starting stacks.".into()
+            } else if cfg.charts_for(cfg.players).is_some() {
+                "Starting stacks. Your own preflop charts should be made for them.".into()
+            } else {
+                "The built-in preflop charts assume 100bb stacks: at other depths they (and your preflop grades) are a rough guide.".into()
             },
         ),
         SetupItem::Rake => {
@@ -224,7 +231,7 @@ pub fn value(app: &App, item: SetupItem) -> (String, String) {
             SolverBackend::Auto => s(
                 "Auto",
                 if solver::GPU_SUPPORT {
-                    "Turn and flop solves (heads-up and 3-way) run on the NVIDIA GPU when one is free (several times faster), otherwise on the CPU."
+                    "Turn and flop solves (heads-up and 3-way) run on the NVIDIA GPU when one is free (several times faster heads-up, about 2-3x for 3-way), otherwise on the CPU."
                 } else {
                     "This build has no GPU support (build with --features gpu), so solves run on the CPU."
                 },
@@ -339,6 +346,7 @@ fn set_players(app: &mut App, n: usize) {
     } else if app.session.config.hero_position != before {
         app.flash(match app.session.config.hero_position {
             HeroPosition::Seats(_) => "Positions this table doesn't have were unticked.",
+            _ if n == 2 => "This table has none of your chosen positions, so you alternate.",
             _ => "This table has none of your chosen positions, so you rotate.",
         });
     }
@@ -366,15 +374,23 @@ fn combo(
     (r.response, chosen)
 }
 
+/// The chosen positions by this table's names (a button kept from a bigger
+/// table is the small blind heads-up).
+fn ticked(chosen: &HeroPosition, players: usize) -> Vec<&'static str> {
+    let on =
+        |name: &&str| holdem::game::position_offset(players, name).is_some_and(|o| chosen.allows(players, o));
+    holdem::game::positions(players).into_iter().filter(on).collect()
+}
+
 /// A checkbox per position of the table (with chosen positions).
 fn position_boxes(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
     let players = app.session.config.players;
+    let now = ticked(&app.session.config.hero_position, players);
     let mut clicked = None;
     let r = ui
         .horizontal_wrapped(|ui| {
             for name in holdem::game::positions(players) {
-                let mut on = holdem::game::position_offset(players, name)
-                    .is_some_and(|o| app.session.config.hero_position.allows(players, o));
+                let mut on = now.contains(&name);
                 if ui.checkbox(&mut on, name).clicked() {
                     clicked = Some(name);
                 }
@@ -494,8 +510,12 @@ fn control(app: &mut App, ui: &mut egui::Ui, item: SetupItem) -> egui::Response 
             if r.changed() {
                 app.session.config.stack_bb = v;
             }
-            if (r.drag_stopped() || (r.changed() && !r.dragged())) && (v - 100.0).abs() > 1e-9 {
-                app.flash("Note: the built-in preflop charts assume 100bb stacks.");
+            let cfg = &app.session.config;
+            let rough = (v - 100.0).abs() > 1e-9 && cfg.charts_for(cfg.players).is_none();
+            if rough && (r.drag_stopped() || (r.changed() && !r.dragged())) {
+                app.flash(
+                    "Note: the built-in preflop charts (and so your preflop grades) assume 100bb stacks.",
+                );
             }
             r
         }
