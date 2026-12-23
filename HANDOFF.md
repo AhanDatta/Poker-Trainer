@@ -1,11 +1,13 @@
-# Handoff: finish the GUI branch
+# Handoff: the desktop GUI
 
-Repo: `AhanDatta/Poker-Trainer`. Branch: `claude/wizardly-cerf-mkcyak`. One
-commit sits on top of `b30e64a`: `951ca23` "Replace the terminal UI with a
-desktop GUI; interactive review and hand export". It's pushed, and the working
-tree is clean. No PR exists, so don't open one unless the user asks.
+Repo: `AhanDatta/Poker-Trainer`. The GUI branch (`951ca23` "Replace the
+terminal UI with a desktop GUI; interactive review and hand export" and the
+commits after it) is merged into `main`. Section 7 is the newest: the
+`preflop-model` branch merged with the GUI, and preflop grading in it, on its
+own branch. No PR exists for that one, so don't open one unless the user asks. The user's rules for commits and tests
+are in `docs/HANDOFF-preflop-calibration.md`, section 2.
 
-## What the branch already does
+## What the GUI branch did
 
 The user asked for three things, and all three are implemented:
 
@@ -32,7 +34,8 @@ The user asked for three things, and all three are implemented:
 
 The ratatui crate `crates/tui` was deleted. Its `charts_cmd.rs` and
 `selfplay.rs` moved to `crates/gui`. The binary is still `poker-trainer`,
-with the same CLI subcommands.
+with the same CLI subcommands; `export` (`export_cmd.rs`) and
+`solve-preflop` (`solve_preflop_cmd.rs`) came with `preflop-model`.
 
 ### Code map
 - `crates/trainer/src/nodes.rs` (new): `NodeHands`, with the strategy
@@ -49,20 +52,28 @@ with the same CLI subcommands.
   whether a hand has any. Hands saved before this change have no line data,
   and the GUI's `legacy_view` handles them.
 - `crates/trainer/src/export.rs` (new): `hand_markdown`,
-  `hand_markdown_with(ExportOptions)`, `hand_json`, `file_name`.
+  `hand_markdown_with(ExportOptions)`, `hand_json`, `file_name`. (The CSV
+  files of `poker-trainer export` are `csv_export.rs`.)
+- `crates/trainer/src/preflop_grade.rs`, `preflop_line.rs`: the hero's
+  preflop grades, and a hand's preflop line with what the charts do at each
+  decision (what the review, the table and the exports show).
+- `crates/preflop`: the preflop model behind `solve-preflop` and the built-in
+  9-max charts.
 - `crates/gui/src/`:
   - `app.rs` (App, Screen, input, top bar, tick, on_exit flush)
   - `setup.rs`, `sizes.rs`, `table.rs`, `history.rs`
   - `score.rs` (score and sessions)
-  - `review.rs`
+  - `review.rs`, `review/preflop.rs` (preflop decisions)
   - `strategy.rs` (grid/table views shared by review and study)
   - `study.rs`
   - `widgets.rs` (`hand_grid`, cards, bars, `action_keys`), `theme.rs`
   - `main.rs` (clap CLI)
 - Tests:
-  - `crates/gui/tests/ui.rs`: 5 egui_kittest tests covering setup, play,
+  - `crates/gui/tests/ui.rs`: egui_kittest tests covering setup, play,
     review, export, explore-in-study, study flop/turn/editor, sessions,
-    and setup controls.
+    and setup controls; `tests/preflop.rs`: preflop grading and the
+    position picker, without a solver; `tests/review_states.rs`: reviews
+    opened mid-solve, of old saves, and of pots the solver doesn't analyze.
   - `crates/trainer/tests/line_data.rs`: heads-up and 3-way line data, plus
     save/load.
   - Unit tests in `nodes.rs` and `sizes.rs`.
@@ -124,8 +135,8 @@ host compiler):
 - New kittest `gpu_backend_reviews_and_says_where_it_solved` checks the
   setup toast in non-gpu builds, and that the review screen shows the
   fallback note exactly when the solve fell back.
-- 3-way solves have no GPU path at this base (`b30e64a`). The setup text
-  says "Heads-up solves", which matches.
+- 3-way solves had no GPU path at this base (`b30e64a`); they do since the
+  merge in section 7, and the setup text says so.
 
 ### 2. Property-based tests (done)
 
@@ -184,15 +195,14 @@ regression tests:
 Also, `read_details` bounds-checks the reference against the file size.
 
 Still open from the original list:
-- kittests for a 3-way hand review, a legacy saved hand, History keyboard
-  navigation and "Copy export", and sizes-editor edits applied to the
-  session;
+- kittests for a 3-way hand review, History keyboard navigation and "Copy
+  export", and sizes-editor edits applied to the session (a legacy saved
+  hand is covered since section 7);
 - shrinking `details.jsonl`, which is about 200 KB per reviewed heads-up
   hand.
 
 When done, update the README's Testing section if new kinds of tests are
-added, commit on `claude/wizardly-cerf-mkcyak`, push it, and report to the
-user. If something is skipped (e.g. no GPU to run on), say so.
+added. If something is skipped (e.g. no GPU to run on), say so.
 
 ### 4. GUI polish and redesign (done)
 
@@ -287,3 +297,46 @@ fail it); properties `table_grows_with_the_window`,
 `panels_leave_the_middle_room`, `grid_fonts_fit`, and `grid_size_fits`
 now checks the grid uses its width. No benchmark: layout is a few
 rectangles per frame.
+
+### 7. Preflop grading in the GUI (2026-12-22)
+
+Preflop grading was finished on `preflop-model`, but in the terminal UI this
+branch had replaced. The user asked to continue the preflop grading, so that
+branch was merged (it also brings the 3-way GPU solver, `hero_position`, the
+CSV export, and the preflop model with `solve-preflop`) and the grading was
+built into the GUI:
+
+- **Rule (decided with the user, unchanged):** the chart's frequency of the
+  action taken, Best at 50% or the main action, then 15 / 5 / 1%. No EV,
+  counted apart from the solver's grades, and only where a chart covers the
+  spot.
+- **Review:** `review::Sel` is a preflop decision or a street's node. The
+  timeline starts with the preflop line, also for hands that ended preflop
+  or aren't solved yet. The middle is the chart's mix for the range at the
+  spot, the right panel the grade, the mix for the hand, the random number's
+  pick and notes (no chart, other stacks, charts changed since).
+  *Explore in Study* opens study mode's charts at that decision, with the
+  hand's own table size, stacks, bet sizes and charts.
+- **Elsewhere:** table side panel, history pills (left of the "|"; those that
+  don't fit are counted), the score screen's own section, the top bar, and
+  the Markdown and JSON exports.
+- **Setup:** the position picker, and the mode cards stack at laptop width.
+
+A review of the result found these, all fixed with regression tests:
+- Grades at exactly 15%, 5% or 1% came out one step too low when the chart's
+  arithmetic left a rounding error. `verdict_of` has a tolerance
+  (`FREQ_EPS`), and saved grades get their verdict again when loaded.
+- Exports without `reveal_cards` gave away folded opponents' cards through
+  "their exact hand". `export::shows_cards` decides that in one place.
+- The review of an old save had no keys and no "next mistake", and a pot the
+  solver doesn't analyze didn't say why nothing was graded after the flop.
+- "All Best or Good" was said with decisions still ungraded; the strip now
+  counts them ("3 of 5 graded: ...").
+- A flop dealt in study mode from a preflop decision waited behind the hand's
+  own review.
+- The selected decision could be off screen in the timeline.
+- `solve-preflop` noticed an output path it can't write only after solving.
+
+Not tested here: the GPU paths (no GPU on the machine this was done on).
+Open: see step 5 in `docs/ROADMAP.md` (EVs for grades against model-made
+charts, chart sets for other stacks and rake, multiway calibration).

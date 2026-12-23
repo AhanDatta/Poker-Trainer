@@ -107,7 +107,7 @@ for this list).
 | Where | Keys |
 |---|---|
 | Setup | **Enter** play / open study · **O** sessions · **G** frequency score · **W** save settings |
-| Table | **F** fold · **C**/**X**/**K** check/call · **1–9** bet/raise sizes · **A** largest raise · **N**/Enter next hand · **R** solver review · **H** history · **G** frequency score · **S**/Esc settings |
+| Table | **F** fold · **C**/**X**/**K** check/call · **1–9** bet/raise sizes · **A** largest raise · **N**/Enter next hand · **R** review · **H** history · **G** frequency score · **S**/Esc settings |
 | Review | ⬆/⬇ (or **K**/**J**) previous/next decision on the line · **M** next mistake · **V** switch GTO / villain's-actual-range solve · **N** next hand · Esc back |
 | History | ⬆/⬇ select · Enter open the review · Esc back (click a row to open it) |
 | Study | **F**/**C**/**1–9**/**A** take an action · arrows pick a hand · **Tab** strategy / EV / each player's range · **Backspace**/**B** back · **Home** start of the line · **N** new random board · **E** type a spot · **P** back to preflop · Esc setup |
@@ -159,8 +159,10 @@ Sessions live in `~/.local/share/poker-trainer/sessions` (macOS:
 per reviewed hand) and `details.jsonl` (the solver's per-combo strategy and
 EV at every decision on each hand's line, about 200 KB per reviewed heads-up
 hand; read only when you open that hand's review). Hands saved by older
-versions have no line data: their review shows your graded decisions only. Set `sessions_dir` to keep them elsewhere,
-`save_sessions = false` to turn saving off, or pass `--no-save` for one run.
+versions have no line data: after the flop, their review shows only your
+graded decisions (the preflop line is there as usual). Set `sessions_dir` to
+keep them elsewhere, `save_sessions = false` to turn saving off, or pass
+`--no-save` for one run.
 A continued session uses its own saved settings.
 
 ### Exporting hands (CSV)
@@ -321,20 +323,26 @@ the lines the hand didn't take.
 Going back and forth is cheap: finished turn and river solves are kept for
 lines you leave, and solves you abandon before they finish are cancelled.
 Study solves go ahead of hand reviews in the solver queue, and opening study
-mode cancels unfinished hand reviews.
+mode cancels unfinished hand reviews (from a preflop decision, only once you
+deal a flop: the charts need no solver).
 
 ### Hand review
 
-Open it with **R** (or *Solver review*) after a hand, or from the history.
-Everything on the screen comes from the solver's per-combo strategy at the
-selected decision, so the numbers in different places always agree.
+Open it with **R** (or *Review*) after a hand, or from the history. After the
+flop, everything on the screen comes from the solver's per-combo strategy at
+the selected decision, so the numbers in different places always agree.
+Preflop decisions are shown against the charts (see *Preflop decisions*
+below); they're there as soon as the hand is over, also when it ended
+preflop.
 
 * **Your decisions (top strip):** each of your graded decisions, worst
-  first (by the share of the pot given up), with what it cost; click one to
-  jump to it. **M** (or *Next mistake*) steps through those graded
-  Inaccuracy or worse.
-* **The line (left):** every decision on the hand's line in a solved pot,
-  yours and your opponents', street by street. Yours carry their grade; an
+  first (by grade, then by the share of the pot given up), with what it
+  cost; click one to jump to it. When some of your decisions aren't graded
+  (streets still being solved or not analyzed, preflop spots without a
+  chart) it says so: "3 of 5 graded". **M** (or *Next mistake*) steps
+  through those graded Inaccuracy or worse, preflop ones included.
+* **The line (left):** the preflop action, then every decision in a solved
+  pot, yours and your opponents', street by street. Yours carry their grade; an
   opponent's is flagged when the solver almost never plays their actual hand
   that way ("⚠ 2% for their hand"), so you can see where they deviated.
   ⬆/⬇ step through it.
@@ -362,6 +370,13 @@ selected decision, so the numbers in different places always agree.
   share in range and EV. Click a combo for its details. A combo can play
   differently from its class's average because of card removal, which is
   why "your exact combo" and the class's numbers can differ.
+* **Preflop decisions** use the same layout with the charts' numbers: the
+  grid is the chart's mix for the range that gets there when everyone plays
+  the charts, and the right panel has your grade, how often the chart plays
+  each action with your hand, and what the random number would have picked.
+  Charts have no EVs, so nothing shows a cost. Where no chart covers the
+  spot, the grid shows the fallback rules and says so. *Explore in Study*
+  opens the charts at that decision.
 * **V** switches between the GTO-range solve and the villain's-actual-range
   solve when both were run (*Villain range: both*).
 
@@ -372,7 +387,8 @@ self-contained write-up to paste into a chat with a person or an AI:
 
 * **Copy as Markdown:** the setup (table size, stacks, blinds, rake, bet
   sizes, solver settings and the opponents' styles), the hand history with
-  pots and stacks, the board, the result, and at every decision on the line
+  pots and stacks, the board, the result, your preflop decisions with the
+  charts' mixes and your grades, and at every postflop decision on the line
   the solver's strategy for the whole range and for the actual hand, with EV
   per action and the grade. *…with per-hand strategies* adds the acting
   range's strategy for every hand class at each of your decisions (long, but
@@ -402,19 +418,18 @@ Charts say how often each action is played, not what it's worth, so a
 preflop grade is how often the chart plays the action you chose with your
 hand class:
 
-| ✓ Best | ✓ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
+| ✔ Best | ✔ Good | ?! Inaccuracy | ? Mistake | ?? Blunder |
 |---|---|---|---|---|
 | the chart's main action, or ≥ 50% | ≥ 15% | ≥ 5% | ≥ 1% | < 1% |
 
-They show first in the review (press R after the hand, also when it ended
-preflop), with the chart's mix for your hand and your range at the spot.
-They're counted apart from the solver's grades: the title bar shows
-`Preflop N · X% in chart` (the share graded Best or Good), and accuracy,
-average loss and the frequency score stay postflop only. Spots no chart
-covers (only the fallback rules apply there) say so and aren't graded. A
-hand the chart plays one way but that is close to indifferent still grades
-harshly when you do the other thing, since there is no EV to tell a small
-difference from a big one.
+They show next to the solver's grades on the table after the hand, in the
+review and in the history (left of the "|"), but are counted apart: the
+score screen has a section for each, the top bar shows `Preflop X% good`
+(the share graded Best or Good) once there are 5, and accuracy, average loss
+and the frequency score stay postflop only. Spots no chart covers (only the
+fallback rules apply there) say so and aren't graded. A hand the chart plays
+one way but that is close to indifferent still grades harshly when you do the
+other thing, since there is no EV to tell a small difference from a big one.
 
 ## How it works
 
@@ -657,6 +672,7 @@ cargo run --release -- solve-preflop --players 6 --stack 50 --rake 0 -o charts_6
 | `--deals` | 400 | millions of random deals to solve with; more is closer to the equilibrium |
 | `--threads` | 0 | worker threads (0 = every core) |
 | `--cold-callers` | 1 | most players who may cold-call one raise (the big blind, and players who already acted, always may); 2 makes 9-max about six times bigger |
+| `--limp` | `sb` heads-up, else `never` | open limps: `sb` (the small blind may limp when everyone folded to it) or `never` |
 | `--factors` | built-in | a realization factors file in the same format as the built-in one |
 | `-o`, `--out` | `charts_<players>max.txt` | output file |
 | `--seed` | 1 | (global option) with `--threads 1` the same seed gives the same charts; several threads vary slightly from run to run |
@@ -833,7 +849,14 @@ the turn and flop benchmarks.
   graded decision once, worst first, and **M** and its entries jump to the
   right decision; the history's filters (mistakes only, by position) list
   the right hands and a row click opens its review; the score screen shows
-  the session's grade counts and says when there isn't enough data yet. On
+  the session's grade counts and says when there isn't enough data yet. In
+  a narrow window the top bar drops numbers instead of drawing over the
+  tabs. Preflop grades show on the table, in the review (hands that ended
+  preflop included), the history, the score and the top bar, and
+  *Explore in Study* opens the charts at the decision; the position picker
+  ticks and unticks positions. A review opened while the solver runs, of a
+  hand saved by an older version, or of a pot the solver doesn't analyze
+  shows what's there and says what isn't. On
   a laptop screen (1280×690 points: 1920×1080 at 150% scaling) the action
   buttons are full size, and the review's grid is tall, with everything
   under it on screen, its title clear of the *Explore* button, and the same
@@ -874,6 +897,8 @@ stack_bb = 100.0
 rake_pct = 5.0               # 0 = no rake
 rake_cap_bb = 3.0
 charts_6max = "my_6max.txt"  # optional: your own charts (also charts_hu, charts_9max)
+show_rng = true              # random number at each decision
+save_sessions = true         # sessions_dir = "..." to save elsewhere
 
 [solver]
 flop_mode = "exact"          # exact | fast
@@ -888,9 +913,6 @@ multiway_river_samples = 4
 [scoring]
 pot_weighted = true          # frequency score: weight decisions by the pot
 simulations = 1000           # Monte Carlo samples (capped on long sessions)
-
-show_rng = true              # random number at each decision
-save_sessions = true         # sessions_dir = "..." to save elsewhere
 
 [menu.postflop.flop]
 bet = ["33%", "75%"]
@@ -907,9 +929,10 @@ the presets in `crates/trainer/src/profiles.rs`.
 ## Known limitations / next steps
 
 * **Reviews take a while on small machines.** Solves run one at a time,
-  oldest hand first, while you keep playing; the review screen shows each
-  solve's progress and elapsed time. Wide ranges (limped heads-up pots) are
-  the slowest.
+  in the background from the flop on; the table and the review show the
+  progress and elapsed time. Dealing the next hand stops the review:
+  streets not solved by then stay ungraded. Wide ranges (limped heads-up
+  pots) are the slowest.
 
 * **4+-way pots** aren't analyzed.
 * **3-way solves are approximate:** sampled runouts (including all-in

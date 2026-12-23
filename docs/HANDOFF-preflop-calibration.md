@@ -7,6 +7,18 @@ read `docs/ROADMAP.md` (section 3) on the `preflop-model` branch.
 
 Written 2026-11-13. State as of commit `817aa83`.
 
+**Since then** (this note is kept for its rules, reasons and code facts;
+`docs/ROADMAP.md` section 3 has the results):
+
+- Steps 3.2 to 3.4 are done: measured factors, the 6-max validation,
+  `solve-preflop`, and 9-max charts built in (715 spots). So is preflop
+  grading.
+- Still open from step 3.5: chart sets for other stacks and rake, and
+  multiway calibration with the 3-way solver. Heads-up deeper lines were
+  tried and stay hand-written.
+- The branch is merged with the desktop GUI: the terminal UI, `crates/tui`,
+  is gone, and what the text below puts there is in `crates/gui`.
+
 ---
 
 ## 1. Where to work
@@ -164,7 +176,7 @@ the host when `solve` returns.
 
 ## 5. The plan, step by step
 
-### 3.2 Calibrate realization factors (next)
+### 3.2 Calibrate realization factors (done)
 
 **Goal:** a factor for every `(context, hand class)`, measured with the
 heads-up postflop solver on 6-max 100bb spots, saved as a data file in the
@@ -262,7 +274,7 @@ format with one section per context and 169 values in grid order.
 takes (they approved hours). Run it with `run_in_background`, don't poll,
 and check results when it finishes.
 
-### 3.3 Validate on 6-max
+### 3.3 Validate on 6-max (done)
 
 - Solve 6-max with the calibrated factors, for example via `presolve`, and
   compare with the built-in charts:
@@ -275,9 +287,9 @@ and check results when it finishes.
 - If the fit is poor, investigate (factor noise, the floor, the solve
   config) before moving on, and ask the user if a design change is needed.
 
-### 3.4 The `solve-preflop` command, 9-max charts built in, README
+### 3.4 The `solve-preflop` command, 9-max charts built in, README (done)
 
-- New subcommand in `crates/tui/src/main.rs`, a clap `Cmd` variant next to
+- New subcommand in `crates/gui/src/main.rs`, a clap `Cmd` variant next to
   `ImportCharts` and `Export`. For example:
 
   ```
@@ -288,7 +300,7 @@ and check results when it finishes.
     the settings, factors file and seed.
   - It prints progress and the convergence diagnosis.
   - Use 9-max tree rules with `max_cold_callers = 1`.
-  - `tui` then depends on `preflop`.
+  - `gui` then depends on `preflop`.
 - Generate `crates/trainer/charts/9max_100bb_model.txt` and make
   `ChartSet::builtin(7..=9)` load it (today it returns no charts and uses the
   fallback rules). Update the tests in `trainer/src/preflop.rs` that assert
@@ -319,7 +331,7 @@ solver, and then preflop decision grading in reviews.
   - heads-up: the solver charts for the first decisions plus hand-written
     3-bets;
   - 3–6 players: the 6-max solver charts (2.5bb opens, 5% rake, 506 spots);
-  - 7+ players: no charts.
+  - 7+ players: the preflop model's 9-max charts (715 spots).
 - `fallback_freqs(key, class, players)` is the rule-based fallback.
 - `spot_key(decisions, position)` builds keys: folds of players who never
   entered are omitted, and the format is `"POS:A POS:A>DECIDER"`.

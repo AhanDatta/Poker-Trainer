@@ -360,11 +360,14 @@ Steps:
        the hand (`SavedHand.preflop_grades`, optional: older saves are graded
        when loaded, with the charts of each hand's own table size), and
        counted in `Stats::preflop_decisions` / `preflop_accuracy`.
-     - The review lists preflop decisions first (also for hands that ended
-       preflop): the line, the hand, the grade, the chart's mix for the hand
-       and the hero's range at the spot colored by the chart. The title bar
-       shows `Preflop N · X% in chart`; the history marks the grades;
-       `export` writes `poker-trainer-preflop.csv`.
+     - In the desktop GUI (2026-12-22): the review's line starts with the
+       preflop decisions, everyone's (also for hands that ended preflop):
+       the chart's mix for the range at the spot, the hand, the grade, and
+       *Explore in Study*. The table, the history, the score screen and the
+       top bar (`Preflop X% good`) show the grades, counted apart. A hand's
+       Markdown and JSON exports have the preflop line; `export` writes
+       `poker-trainer-preflop.csv`. `trainer::preflop_line` is the line
+       with what the charts do at each decision.
      - Limit: no EV, so a near-indifferent hand the chart plays purely
        grades harshly the other way. Model EVs for model-made charts would
        fix that for those charts.
